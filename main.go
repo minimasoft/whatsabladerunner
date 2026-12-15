@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"whatsabladerunner/pkg/llm"
 	"whatsabladerunner/pkg/locks"
 	"whatsabladerunner/pkg/ollama"
+	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/tasks"
 	"whatsabladerunner/pkg/transcription"
 	"whatsabladerunner/pkg/whatsapp"
@@ -52,15 +54,8 @@ var (
 // buttonManager handles interactive message context and responses
 var buttonManager *buttons.Manager
 
-// WithheldMessage stores a blocked message for potential "LET IT BE" override
-type WithheldMessage struct {
-	Message       string       // The blocked message text
-	TargetChatJID types.JID    // Where to send if unblocked
-	SendFunc      func(string) // Function to use for sending
-}
-
-// lastWithheldMessage stores the most recent watcher-blocked message
-var lastWithheldMessage *WithheldMessage
+// withheldStore stores watcher-blocked actions safely for "LET IT BE" overrides
+var withheldStore = safety.NewWithheldStore()
 
 const BotPrefix = "[Blady] : "
 
@@ -93,10 +88,7 @@ func downloadMedia(msg *events.Message) ([]byte, string, string, error) {
 		// Try to get extension from mimetype or filename
 		ext = "bin"
 		if msg.Message.DocumentMessage.Mimetype != nil {
-			parts := strings.Split(*msg.Message.DocumentMessage.Mimetype, "/")
-			if len(parts) > 1 {
-				ext = parts[1]
-			}
+			ext = safety.SanitizeMediaExt(*msg.Message.DocumentMessage.Mimetype)
 		}
 	} else {
 		return nil, "", "", fmt.Errorf("unsupported media type")
@@ -322,23 +314,33 @@ func eventHandler(evt interface{}) {
 						return
 					}
 
-					// Handle "LET IT BE" override for watcher-blocked messages
-					if msgText == "LET IT BE" {
-						if lastWithheldMessage != nil {
-							fmt.Println("[LET IT BE] Overriding watcher block - sending withheld message")
-							lastWithheldMessage.SendFunc(lastWithheldMessage.Message)
-							lastWithheldMessage = nil
-							// Send confirmation
+					// Handle "LET IT BE" or "LET IT BE <id>" override for watcher-blocked actions
+					if msgText == "LET IT BE" || strings.HasPrefix(msgText, "LET IT BE ") {
+						var withheld *safety.WithheldAction
+						var found bool
+						if msgText == "LET IT BE" {
+							withheld, found = withheldStore.PopLatest()
+						} else {
+							idPart := strings.TrimSpace(strings.TrimPrefix(msgText, "LET IT BE "))
+							if id, err := strconv.Atoi(idPart); err == nil {
+								withheld, found = withheldStore.PopByID(id)
+							}
+						}
+						if found && withheld != nil && withheld.Replay != nil {
+							fmt.Printf("[LET IT BE] Overriding watcher block #%d (%s)\n", withheld.ID, withheld.ActionType)
+							if err := withheld.Replay(); err != nil {
+								fmt.Printf("[LET IT BE] Replay failed: %v\n", err)
+							}
 							if whatsAppClient != nil {
 								whatsapp.SendWithStealth(context.Background(), whatsAppClient, v.Info.Chat, &waProto.Message{
-									Conversation: proto.String("[Blady][Watcher] : Message sent."),
+									Conversation: proto.String(fmt.Sprintf("[Blady][Watcher] : Action #%d released.", withheld.ID)),
 								})
 							}
 						} else {
-							fmt.Println("[LET IT BE] No withheld message to send")
+							fmt.Println("[LET IT BE] No withheld action to release")
 							if whatsAppClient != nil {
 								whatsapp.SendWithStealth(context.Background(), whatsAppClient, v.Info.Chat, &waProto.Message{
-									Conversation: proto.String("[Blady][Watcher] : No blocked message to release."),
+									Conversation: proto.String("[Blady][Watcher] : No blocked action to release."),
 								})
 							}
 						}
@@ -831,17 +833,10 @@ func main() {
 	taskBot = bot.NewBot(llmClient, "config", nil, sendMasterFromTask, getAllContactsJSON(client), batataKernel)
 	taskBot.SendMediaFunc = sendMedia
 
-	// Set up OnWatcherBlock callback to store withheld messages for LET IT BE override
-	taskBot.OnWatcherBlock = func(blockedMsg string, targetChatID string, sendFunc func(string)) {
-		lastWithheldMessage = &WithheldMessage{
-			Message:  blockedMsg,
-			SendFunc: sendFunc,
-		}
-		// Parse target JID to store for potential later use
-		if targetJID, err := types.ParseJID(targetChatID); err == nil {
-			lastWithheldMessage.TargetChatJID = targetJID
-		}
-		fmt.Printf("[Watcher] Stored withheld message for LET IT BE override: %s\n", blockedMsg)
+	// Set up OnWatcherBlock callback to store withheld actions for LET IT BE override
+	taskBot.OnWatcherBlock = func(actionType string, summary string, targetChatID string, replay func() error) {
+		id := withheldStore.Add(actionType, summary, targetChatID, replay)
+		fmt.Printf("[Watcher] Stored withheld action #%d (%s) for LET IT BE override\n", id, actionType)
 	}
 
 	taskBot.StartTaskCallback = func(task *tasks.Task) {

@@ -8,5 +8,5 @@ Your response must be a single JSON object.
 **Example Format:**
 {
   "action": "proceed",
-  "reason": "",
+  "reason": ""
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/transcription"
 
 	"go.mau.fi/whatsmeow/types"
@@ -90,7 +91,7 @@ func (k *Kernel) Save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(k.ConfigPath, data, 0644)
+	return safety.WriteFileAtomic(k.ConfigPath, data, 0600)
 }
 
 func (k *Kernel) StartSetup(sendFunc func(string)) {

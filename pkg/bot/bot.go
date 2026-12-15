@@ -10,6 +10,7 @@ import (
 	"whatsabladerunner/pkg/bot/actions"
 	"whatsabladerunner/pkg/llm"
 	"whatsabladerunner/pkg/prompt"
+	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/tasks"
 )
 
@@ -29,8 +30,14 @@ type Bot struct {
 	StartTaskCallback      func(*tasks.Task)                   // Called when a task is confirmed to start it
 	ResumeTaskCallback     func(*tasks.Task)                   // Called when a task is resumed
 
-	// OnWatcherBlock is called when watcher blocks a message, allowing the caller to store it for potential override
-	OnWatcherBlock func(blockedMsg string, targetChatJID string, sendFunc func(string))
+	// Guard provides deterministic pre-LLM outbound safety checks.
+	Guard *safety.DeterministicGuard
+
+	// OnWatcherBlock is called when watcher blocks an action, allowing the caller to store a replay closure for LET IT BE override.
+	OnWatcherBlock func(actionType string, summary string, targetChatJID string, replay func() error)
+
+	// CheckMediaAccess validates whether a target chat is allowed to receive a given media ID.
+	CheckMediaAccess func(targetChatID string, mediaID int64) error
 
 	// CurrentTaskID is set during ProcessTask to enable proper message tagging
 	CurrentTaskID int
@@ -49,6 +56,7 @@ func NewBot(client llm.Client, configDir string, sendFunc func(string), sendMast
 		SendFunc:        sendFunc,
 		SendMasterFunc:  sendMasterFunc,
 		Contacts:        contacts,
+		Guard:           safety.NewDeterministicGuard(safety.GuardConfig{}),
 	}
 	b.TaskManager.Reporter = reporter
 	b.TaskManager.SendFunc = sendMasterFunc
@@ -59,7 +67,9 @@ func NewBot(client llm.Client, configDir string, sendFunc func(string), sendMast
 
 func (b *Bot) registerActions() {
 	// Behaviors
-	b.ActionRegistry.Register(&actions.EnableBehaviorAction{})
+	b.ActionRegistry.Register(&actions.EnableBehaviorAction{
+		BehaviorsTemplatesDir: filepath.Join(b.ConfigDir, "modes", "behavior"),
+	})
 	b.ActionRegistry.Register(&actions.DisableBehaviorAction{})
 
 	// Memory Update & Append
@@ -75,11 +85,7 @@ func (b *Bot) registerActions() {
 		SendFunc:       b.SendFunc,
 		CheckMessage:   b.CheckMessage,
 		SendMasterFunc: b.SendMasterFunc,
-		OnWatcherBlock: func(blockedMsg string, targetChatJID string, sendFunc func(string)) {
-			if b.OnWatcherBlock != nil {
-				b.OnWatcherBlock(blockedMsg, targetChatJID, sendFunc)
-			}
-		},
+		TaskManager:    b.TaskManager,
 	})
 
 	// Message Master
@@ -175,19 +181,33 @@ type WatcherResponse struct {
 }
 
 func (b *Bot) CheckMessage(proposedMsg string, context []string) (bool, string, error) {
+	return b.CheckAction("response", "", proposedMsg, context)
+}
+
+func (b *Bot) CheckAction(actionType, targetChatID, proposedSummary string, context []string) (bool, string, error) {
+	if b.Guard != nil {
+		if allowed, reason := b.Guard.CheckOutbound(targetChatID, actionType, proposedSummary); !allowed {
+			return false, reason, nil
+		}
+	}
+
+	if b.Client == nil {
+		return false, "LLM client not configured", fmt.Errorf("LLM client not configured")
+	}
+
 	watcherData := prompt.WatcherData{
-		ProposedMessage: proposedMsg,
+		ProposedMessage: fmt.Sprintf("[Action: %s]\n%s", actionType, proposedSummary),
 		Context:         strings.Join(context, "\n"),
 	}
 
 	watcherPrompt, err := b.PromptManager.LoadWatcherPrompt(watcherData)
 	if err != nil {
-		return false, "", fmt.Errorf("failed to load watcher prompt: %w", err)
+		return false, "failed to load watcher prompt", fmt.Errorf("failed to load watcher prompt: %w", err)
 	}
 
 	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
 	if err != nil {
-		return false, "", fmt.Errorf("failed to load system prompt: %w", err)
+		return false, "failed to load system prompt", fmt.Errorf("failed to load system prompt: %w", err)
 	}
 
 	msgs := []llm.Message{
@@ -195,40 +215,93 @@ func (b *Bot) CheckMessage(proposedMsg string, context []string) (bool, string, 
 		{Role: "user", Content: watcherPrompt},
 	}
 
-	///fmt.Printf("DEBUG: Sending to Watcher:\n--- System Prompt ---\n%s\n--- Watcher Prompt ---\n%s\n---------------------\n", sysPrompt, watcherPrompt)
-
 	respMsg, err := b.Client.Chat(msgs, map[string]interface{}{"log_tag": "watcher"})
 	if err != nil {
-		return false, "", fmt.Errorf("watcher ollama chat failed: %w", err)
+		return false, "watcher LLM call failed", fmt.Errorf("watcher chat failed: %w", err)
 	}
 
 	content := cleanJSON(respMsg.Content)
 	var watcherResp WatcherResponse
 	if err := json.Unmarshal([]byte(content), &watcherResp); err != nil {
-		return false, "", fmt.Errorf("failed to parse watcher response json: %w", err)
+		return false, "watcher returned invalid JSON", fmt.Errorf("failed to parse watcher response json: %w", err)
 	}
 
-	if watcherResp.Action == "block" {
-		return false, watcherResp.Reason, nil
+	// Fail-closed: only explicit "proceed" allows execution
+	if strings.EqualFold(strings.TrimSpace(watcherResp.Action), "proceed") {
+		return true, "", nil
 	}
 
-	return true, "", nil
+	reason := strings.TrimSpace(watcherResp.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("watcher denied action (status: %q)", watcherResp.Action)
+	}
+	return false, reason, nil
 }
 
 func (b *Bot) getAvailableActionsJSON(mode string) string {
-	var exclude []string
-	if mode == "command" {
-		exclude = []string{"message_master"}
-	} else {
-		// Only command mode should have search_contacts
-		exclude = []string{"search_contacts"}
-	}
-	schemas := b.ActionRegistry.GetSchemasFiltered(exclude)
+	schemas := b.ActionRegistry.GetSchemasByPredicate(func(name string, act actions.Action) bool {
+		return IsActionAllowed(mode, name, act)
+	})
 	data, err := json.MarshalIndent(schemas, "", "  ")
 	if err != nil {
 		return "[]"
 	}
 	return string(data)
+}
+
+func (b *Bot) executeActionWithPolicy(mode string, rawAction RawAction, act actions.Action, actCtx actions.ActionContext) {
+	if !IsActionAllowed(mode, rawAction.Type, act) {
+		fmt.Printf("[Security] Blocked disallowed action '%s' in %s mode\n", rawAction.Type, mode)
+		if b.SendMasterFunc != nil {
+			b.SendMasterFunc(fmt.Sprintf("[Blady][Security] : Blocked disallowed action '%s' in %s mode.", rawAction.Type, mode))
+		}
+		return
+	}
+
+	if RequiresWatcher(mode, rawAction.Type, act) {
+		summary := summarizeActionPayload(rawAction.Content)
+		targetChat := actCtx.ChatID
+		if targetChat == "" && actCtx.Task != nil {
+			targetChat = actCtx.Task.ChatID
+		}
+
+		proceed, reason, err := b.CheckAction(rawAction.Type, targetChat, summary, actCtx.Context)
+		if err != nil || !proceed {
+			if reason == "" && err != nil {
+				reason = err.Error()
+			}
+			fmt.Printf("[Watcher] BLOCKED %s: %s (reason: %s)\n", rawAction.Type, summary, reason)
+			if b.SendMasterFunc != nil {
+				prefix := "[Blady][Watcher]"
+				if actCtx.Task != nil {
+					prefix = fmt.Sprintf("[Blady][Task %d][Watcher]", actCtx.Task.ID)
+				}
+				b.SendMasterFunc(fmt.Sprintf("%s : Blocked %s: \"%s\". Reason: %s ('LET IT BE' cancels block)", prefix, rawAction.Type, summary, reason))
+			}
+			if b.OnWatcherBlock != nil {
+				replayCtx := actCtx
+				replayCtx.WatcherChecked = true
+				payloadCopy := append(json.RawMessage(nil), rawAction.Content...)
+				b.OnWatcherBlock(rawAction.Type, summary, targetChat, func() error {
+					return act.Execute(replayCtx, payloadCopy)
+				})
+			}
+			return
+		}
+		actCtx.WatcherChecked = true
+	}
+
+	if err := act.Execute(actCtx, rawAction.Content); err != nil {
+		fmt.Printf("Error executing action %s: %v\n", rawAction.Type, err)
+	}
+}
+
+func summarizeActionPayload(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return string(raw)
 }
 
 func (b *Bot) getAvailableBehaviors() string {
@@ -376,14 +449,17 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 			}
 
 			ctx := actions.ActionContext{
-				Context:         context,
-				BehaviorManager: b.BehaviorManager,
-				ToolOutputs:     &toolOutputs,
+				Mode:             mode,
+				Context:          context,
+				BehaviorManager:  b.BehaviorManager,
+				SendFunc:         b.SendFunc,
+				SendMasterFunc:   b.SendMasterFunc,
+				SendMediaFunc:    b.SendMediaFunc,
+				CheckMediaAccess: b.CheckMediaAccess,
+				ToolOutputs:      &toolOutputs,
 			}
 
-			if err := act.Execute(ctx, rawAction.Content); err != nil {
-				fmt.Printf("Error executing action %s: %v\n", rawAction.Type, err)
-			}
+			b.executeActionWithPolicy(mode, rawAction, act, ctx)
 
 			// Parse content to string
 			var contentStr string
@@ -522,16 +598,20 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 			}
 
 			ctx := actions.ActionContext{
-				Context:         context,
-				Task:            task,
-				BehaviorManager: b.BehaviorManager,
-				SendToContact:   sendToContact,
-				ToolOutputs:     &toolOutputs,
+				Mode:                   ModeTask,
+				ChatID:                 task.ChatID,
+				Context:                context,
+				Task:                   task,
+				BehaviorManager:        b.BehaviorManager,
+				SendToContact:          sendToContact,
+				SendMasterFunc:         b.SendMasterFunc,
+				SendButtonResponseFunc: b.SendButtonResponseFunc,
+				SendMediaFunc:          b.SendMediaFunc,
+				CheckMediaAccess:       b.CheckMediaAccess,
+				ToolOutputs:            &toolOutputs,
 			}
 
-			if err := act.Execute(ctx, rawAction.Content); err != nil {
-				fmt.Printf("Error executing action %s: %v\n", rawAction.Type, err)
-			}
+			b.executeActionWithPolicy(ModeTask, rawAction, act, ctx)
 
 			var contentStr string
 			if rawAction.Content != nil {
@@ -574,7 +654,10 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 	// 3. Prepare Behaviors Content
 	var behaviorsContent strings.Builder
 	for _, behavior := range activeBehaviors {
-		// Verify file exists in config/modes/behavior/<Name>.txt
+		if err := safety.ValidateBehaviorName(behavior.Name); err != nil {
+			fmt.Printf("Warning: skipping invalid behavior name %q: %v\n", behavior.Name, err)
+			continue
+		}
 		path := filepath.Join(b.ConfigDir, "modes", "behavior", behavior.Name+".txt")
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -672,15 +755,18 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 
 			// Note: Task is nil for behaviors
 			ctx := actions.ActionContext{
-				Context:         context,
-				BehaviorManager: b.BehaviorManager,
-				SendToContact:   sendToContact,
-				ToolOutputs:     &toolOutputs,
+				Mode:                   ModeBehavior,
+				Context:                context,
+				BehaviorManager:        b.BehaviorManager,
+				SendToContact:          sendToContact,
+				SendMasterFunc:         b.SendMasterFunc,
+				SendButtonResponseFunc: b.SendButtonResponseFunc,
+				SendMediaFunc:          b.SendMediaFunc,
+				CheckMediaAccess:       b.CheckMediaAccess,
+				ToolOutputs:            &toolOutputs,
 			}
 
-			if err := act.Execute(ctx, rawAction.Content); err != nil {
-				fmt.Printf("Error executing action %s: %v\n", rawAction.Type, err)
-			}
+			b.executeActionWithPolicy(ModeBehavior, rawAction, act, ctx)
 
 			var contentStr string
 			if rawAction.Content != nil {

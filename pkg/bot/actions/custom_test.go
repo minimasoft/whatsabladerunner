@@ -32,6 +32,7 @@ func TestCustomAction(t *testing.T) {
 		"description": "A test action",
 		"url": "` + server.URL + `",
 		"response_to_llm": true,
+		"allow_private_networks": true,
 		"parameters": {"type": "object"}
 	}`
 	configPath := filepath.Join(tmpDir, "test_action.json")
@@ -84,10 +85,11 @@ func TestCustomAction_GET(t *testing.T) {
 
 	// 2. Setup Config
 	config := CustomActionConfig{
-		Name:        "get_action",
-		Description: "A get action",
-		Method:      "GET",
-		URL:         server.URL + "/test",
+		Name:                 "get_action",
+		Description:          "A get action",
+		Method:               "GET",
+		URL:                  server.URL + "/test",
+		AllowPrivateNetworks: true,
 	}
 	action := &CustomAction{Config: config}
 
@@ -115,9 +117,10 @@ func TestCustomAction_Templating(t *testing.T) {
 
 	// 2. Setup Config with template
 	config := CustomActionConfig{
-		Name:   "template_action",
-		Method: "GET",
-		URL:    server.URL + "/docs/{doc_id}",
+		Name:                 "template_action",
+		Method:               "GET",
+		URL:                  server.URL + "/docs/{doc_id}",
+		AllowPrivateNetworks: true,
 	}
 	action := &CustomAction{Config: config}
 

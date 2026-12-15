@@ -4,15 +4,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/tasks"
 )
+
+var defaultMemoryMu sync.Mutex
 
 // --- EnableBehaviorAction ---
 
 type EnableBehaviorAction struct {
-	// Function usually injected or we use ctx.BehaviorManager
+	BehaviorsTemplatesDir string
 }
 
 func (a *EnableBehaviorAction) GetSchema() ActionSchema {
@@ -51,6 +56,16 @@ func (a *EnableBehaviorAction) Execute(ctx ActionContext, payload json.RawMessag
 	} else {
 		if err := json.Unmarshal(payload, &input); err != nil {
 			return fmt.Errorf("failed to parse enable_behavior content: %w", err)
+		}
+	}
+
+	if err := safety.ValidateBehaviorName(input.Behavior); err != nil {
+		return fmt.Errorf("invalid behavior name: %w", err)
+	}
+	if a.BehaviorsTemplatesDir != "" {
+		tmplPath := filepath.Join(a.BehaviorsTemplatesDir, input.Behavior+".txt")
+		if _, err := os.Stat(tmplPath); err != nil {
+			return fmt.Errorf("behavior template '%s' does not exist", input.Behavior)
 		}
 	}
 
@@ -110,6 +125,14 @@ func (a *DisableBehaviorAction) Execute(ctx ActionContext, payload json.RawMessa
 
 type MemoryUpdateAction struct {
 	MemoriesPath string
+	Mu           *sync.Mutex
+}
+
+func (a *MemoryUpdateAction) lock() *sync.Mutex {
+	if a.Mu != nil {
+		return a.Mu
+	}
+	return &defaultMemoryMu
 }
 
 func (a *MemoryUpdateAction) GetSchema() ActionSchema {
@@ -129,7 +152,11 @@ func (a *MemoryUpdateAction) Execute(ctx ActionContext, payload json.RawMessage)
 		return fmt.Errorf("invalid payload for memory_update: %w", err)
 	}
 
-	if err := os.WriteFile(a.MemoriesPath, []byte(contentStr), 0644); err != nil {
+	mu := a.lock()
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := safety.WriteFileAtomic(a.MemoriesPath, []byte(contentStr), 0600); err != nil {
 		return fmt.Errorf("failed to write memories: %w", err)
 	}
 	fmt.Println("Memories updated.")
@@ -140,6 +167,14 @@ func (a *MemoryUpdateAction) Execute(ctx ActionContext, payload json.RawMessage)
 
 type MemoryAppendAction struct {
 	MemoriesPath string
+	Mu           *sync.Mutex
+}
+
+func (a *MemoryAppendAction) lock() *sync.Mutex {
+	if a.Mu != nil {
+		return a.Mu
+	}
+	return &defaultMemoryMu
 }
 
 func (a *MemoryAppendAction) GetSchema() ActionSchema {
@@ -156,25 +191,23 @@ func (a *MemoryAppendAction) Execute(ctx ActionContext, payload json.RawMessage)
 		return fmt.Errorf("invalid payload for memory_append: %w", err)
 	}
 
-	f, err := os.OpenFile(a.MemoriesPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return fmt.Errorf("failed to open memories for append: %w", err)
-	}
-	defer f.Close()
+	mu := a.lock()
+	mu.Lock()
+	defer mu.Unlock()
 
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("failed to stat memories file: %w", err)
+	existing, err := os.ReadFile(a.MemoriesPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to read memories for append: %w", err)
 	}
 
-	// Add a newline if file is not empty and doesn't end with one
-	if info.Size() > 0 {
-		if _, err := f.WriteString("\n"); err != nil {
-			return fmt.Errorf("failed to write newline to memories: %w", err)
-		}
+	var updated string
+	if len(existing) > 0 {
+		updated = string(existing) + "\n" + contentStr
+	} else {
+		updated = contentStr
 	}
 
-	if _, err := f.WriteString(contentStr); err != nil {
+	if err := safety.WriteFileAtomic(a.MemoriesPath, []byte(updated), 0600); err != nil {
 		return fmt.Errorf("failed to append to memories: %w", err)
 	}
 
@@ -189,6 +222,7 @@ type ResponseAction struct {
 	CheckMessage   func(proposedMsg string, context []string) (bool, string, error)
 	SendMasterFunc func(string)
 	OnWatcherBlock func(blockedMsg string, targetChatJID string, sendFunc func(string))
+	TaskManager    *tasks.TaskManager
 }
 
 func (a *ResponseAction) GetSchema() ActionSchema {
@@ -205,25 +239,29 @@ func (a *ResponseAction) Execute(ctx ActionContext, payload json.RawMessage) err
 		return fmt.Errorf("invalid payload for response: %w", err)
 	}
 
+	sendMaster := ctx.SendMasterFunc
+	if sendMaster == nil {
+		sendMaster = a.SendMasterFunc
+	}
+
 	// Helper to send feedback to master
 	logToMaster := func(msg string) {
-		if a.SendMasterFunc != nil {
+		if sendMaster != nil {
 			if ctx.Task != nil {
-				a.SendMasterFunc(fmt.Sprintf("[Blady][Task %d] : %s", ctx.Task.ID, msg))
+				sendMaster(fmt.Sprintf("[Blady][Task %d] : %s", ctx.Task.ID, msg))
 			} else {
-				a.SendMasterFunc(fmt.Sprintf("[Blady] : %s", msg))
+				sendMaster(fmt.Sprintf("[Blady] : %s", msg))
 			}
 		}
 	}
 
-	if ctx.Task != nil {
-		// Task Mode: Check with Watcher
-		if a.CheckMessage != nil {
+	isExternal := ctx.Mode == "task" || ctx.Mode == "behavior" || ctx.Task != nil
+	if isExternal {
+		// Fallback Watcher check only if centralized Bot watcher did not already run
+		if !ctx.WatcherChecked && a.CheckMessage != nil {
 			proceed, reason, err := a.CheckMessage(contentStr, ctx.Context)
 			if err != nil {
 				logToMaster(fmt.Sprintf("Error in Watcher check: %v", err))
-				// Fail safe? Or continue? Bot code continued with warning.
-				// But block if error prevents verification? Safe to block.
 				return fmt.Errorf("watcher check error: %w", err)
 			}
 
@@ -231,35 +269,38 @@ func (a *ResponseAction) Execute(ctx ActionContext, payload json.RawMessage) err
 				fmt.Printf("Watcher BLOCKED message: %s. Reason: %s\n", contentStr, reason)
 				logToMaster(fmt.Sprintf("[Watcher] : Blocked: \"%s\". Reason: %s ('LET IT BE' cancels block)", contentStr, reason))
 
+				targetChat := ctx.ChatID
+				if targetChat == "" && ctx.Task != nil {
+					targetChat = ctx.Task.ChatID
+				}
 				if a.OnWatcherBlock != nil && ctx.SendToContact != nil {
-					a.OnWatcherBlock(contentStr, ctx.Task.ChatID, ctx.SendToContact)
+					a.OnWatcherBlock(contentStr, targetChat, ctx.SendToContact)
 				}
 				return nil // Blocked, so we don't send
 			}
 		}
 
-		// Send to contact
+		// Send to contact (works for both Task and Behavior modes)
 		if ctx.SendToContact != nil {
 			ctx.SendToContact(contentStr)
 		}
 
-		// Transition task to running if pending
-		// We need access to TaskManager to set status?
-		// The original code did: b.TaskManager.SetTaskRunning(task.ID)
-		// We don't have TaskManager here.
-		// Maybe ActionContext should have a callback "SetTaskRunning"?
-		// Or we pass TaskManager to ResponseAction.
-		// ResponseAction doesn't seemingly need TaskManager usually, but side-effect of sending in task mode requires it.
-		// ACTUALLY, I missed dependencies. I should probably inject a wrapper or interface.
-		// For now, I'll ignore the status update side-effect here? No, that's important.
-		// I will handle this by emitting an event or modifying Task object?
-		// Task object is a pointer but modifying it doesn't save it.
-		// I will rely on the caller to handle status updates? No, action is encapsulation.
-		// I'll add TaskManager to ResponseAction dependencies.
+		// Transition task from pending to running on first response
+		if ctx.Task != nil && ctx.Task.Status == tasks.StatusPending && a.TaskManager != nil {
+			if err := a.TaskManager.SetTaskRunning(ctx.Task.ID); err != nil {
+				fmt.Printf("Failed to set task running: %v\n", err)
+			} else {
+				ctx.Task.Status = tasks.StatusRunning
+			}
+		}
 	} else {
 		// Command Mode (Response to Master/Self)
-		if a.SendFunc != nil {
-			a.SendFunc("[Blady] : " + contentStr)
+		sendFn := ctx.SendFunc
+		if sendFn == nil {
+			sendFn = a.SendFunc
+		}
+		if sendFn != nil {
+			sendFn("[Blady] : " + contentStr)
 		}
 	}
 	return nil
@@ -285,11 +326,15 @@ func (a *MessageMasterAction) Execute(ctx ActionContext, payload json.RawMessage
 		return fmt.Errorf("invalid payload for message_master: %w", err)
 	}
 
-	if a.SendMasterFunc != nil {
+	sendMaster := ctx.SendMasterFunc
+	if sendMaster == nil {
+		sendMaster = a.SendMasterFunc
+	}
+	if sendMaster != nil {
 		if ctx.Task != nil {
-			a.SendMasterFunc(fmt.Sprintf("[Blady][Task %d] : %s", ctx.Task.ID, contentStr))
+			sendMaster(fmt.Sprintf("[Blady][Task %d] : %s", ctx.Task.ID, contentStr))
 		} else {
-			a.SendMasterFunc(contentStr)
+			sendMaster(contentStr)
 		}
 	}
 	return nil
@@ -334,11 +379,16 @@ func (a *CreateTaskAction) Execute(ctx ActionContext, payload json.RawMessage) e
 		}
 	}
 
+	sendFn := ctx.SendFunc
+	if sendFn == nil {
+		sendFn = a.SendFunc
+	}
+
 	// Validate contact
 	if !a.isValidContact(input.Contact) {
 		msg := fmt.Sprintf("Error: contact '%s' not found.", input.Contact)
-		if a.SendFunc != nil {
-			a.SendFunc("[Blady] : " + msg)
+		if sendFn != nil {
+			sendFn("[Blady] : " + msg)
 		}
 		return fmt.Errorf("%s", msg)
 	}
@@ -346,31 +396,39 @@ func (a *CreateTaskAction) Execute(ctx ActionContext, payload json.RawMessage) e
 	task, err := a.TaskManager.CreateTask(input.Objective, input.Contact, input.OriginalOrders, input.ScheduleDatetime)
 	if err != nil {
 		msg := fmt.Sprintf("Error creating task: %v", err)
-		if a.SendFunc != nil {
-			a.SendFunc("[Blady] : " + msg)
+		if sendFn != nil {
+			sendFn("[Blady] : " + msg)
 		}
 		return err
 	}
 
-	if a.SendFunc != nil {
+	if sendFn != nil {
 		taskJSON, _ := json.MarshalIndent(task, "", "  ")
-		a.SendFunc(fmt.Sprintf("[Blady] : Tarea creada:\n```json\n%s\n```", string(taskJSON)))
+		sendFn(fmt.Sprintf("[Blady] : Tarea creada:\n```json\n%s\n```", string(taskJSON)))
 	}
 	return nil
 }
 
 func (a *CreateTaskAction) isValidContact(contact string) bool {
-	if a.GetContacts == nil {
-		fmt.Println("[CreateTaskAction] No contacts found.")
+	if contact == "" || a.GetContacts == nil {
 		return false
 	}
-	contacts := a.GetContacts()
-	fmt.Println("[CreateTaskAction] Contacts: " + contacts)
-	if contacts == "" || contacts == "[]" {
-		fmt.Println("[CreateTaskAction] Contacts are empty")
+	contactsJSON := a.GetContacts()
+	if contactsJSON == "" || contactsJSON == "[]" {
 		return false
 	}
-	return strings.Contains(contacts, contact)
+	var entries []struct {
+		Number string `json:"num"`
+	}
+	if err := json.Unmarshal([]byte(contactsJSON), &entries); err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Number == contact {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Task Management Actions ---
@@ -440,6 +498,9 @@ func (a *TaskManagementAction) Execute(ctx ActionContext, payload json.RawMessag
 			a.StartTaskCallback(task)
 		}
 	case TaskPause:
+		if ctx.Mode == "task" && ctx.Task != nil && id != ctx.Task.ID {
+			return fmt.Errorf("cannot pause task %d from task %d", id, ctx.Task.ID)
+		}
 		return a.TaskManager.PauseTask(id)
 	case TaskResume:
 		if err := a.TaskManager.ResumeTask(id); err != nil {
@@ -498,24 +559,27 @@ func (a *SendMediaAction) Execute(ctx ActionContext, payload json.RawMessage) er
 		return fmt.Errorf("invalid media ID: %w", err)
 	}
 
-	if a.SendMediaFunc != nil {
+	sendMediaFn := ctx.SendMediaFunc
+	if sendMediaFn == nil {
+		sendMediaFn = a.SendMediaFunc
+	}
+	if sendMediaFn != nil {
 		target := ""
 		if a.ToMaster {
 			target = "master"
 		} else {
-			// In task mode?
 			if ctx.Task != nil {
 				target = ctx.Task.ChatID
-			} else {
-				// In command mode, empty string implies replying to current chat if supported,
-				// but SendMediaFunc usually requires a JID.
-				// bot.go implementation:
-				// case "send_media": ... b.SendMediaFunc("", id)
-				// So we assume "" is handled or we pass "" and let it fail/default.
-				target = ""
+			} else if ctx.ChatID != "" {
+				target = ctx.ChatID
+			}
+			if ctx.CheckMediaAccess != nil {
+				if err := ctx.CheckMediaAccess(target, id); err != nil {
+					return fmt.Errorf("media access denied for ID %d: %w", id, err)
+				}
 			}
 		}
-		a.SendMediaFunc(target, id)
+		sendMediaFn(target, id)
 	}
 	return nil
 }
@@ -561,8 +625,12 @@ func (a *ButtonResponseAction) Execute(ctx ActionContext, payload json.RawMessag
 		}
 	}
 
-	if a.SendButtonResponseFunc != nil {
-		a.SendButtonResponseFunc(btnResp.DisplayText, btnResp.ButtonID)
+	sendBtnFn := ctx.SendButtonResponseFunc
+	if sendBtnFn == nil {
+		sendBtnFn = a.SendButtonResponseFunc
+	}
+	if sendBtnFn != nil {
+		sendBtnFn(btnResp.DisplayText, btnResp.ButtonID)
 	}
 
 	// Side-effect: Transition task to running if pending

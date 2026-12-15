@@ -15,13 +15,21 @@ type ActionSchema struct {
 	Parameters  json.RawMessage `json:"parameters"` // JSON Schema object
 }
 
-// ActionContext holds execution context
+// ActionContext holds per-execution context for an action.
 type ActionContext struct {
-	Context         []string
-	Task            *tasks.Task // nil if not in task mode
-	BehaviorManager *behaviors.BehaviorManager
-	SendToContact   func(string)
-	ToolOutputs     *[]string // New: For returning tool results to the loop
+	Mode                   string
+	ChatID                 string
+	Context                []string
+	Task                   *tasks.Task // nil if not in task mode
+	BehaviorManager        *behaviors.BehaviorManager
+	SendFunc               func(string)
+	SendToContact          func(string)
+	SendMasterFunc         func(string)
+	SendButtonResponseFunc func(displayText, buttonID string)
+	SendMediaFunc          func(chatJID string, mediaID int64)
+	CheckMediaAccess       func(targetChatID string, mediaID int64) error
+	WatcherChecked         bool
+	ToolOutputs            *[]string // For returning tool results to the loop
 }
 
 // Action represents an executable action
@@ -72,6 +80,20 @@ func (r *Registry) GetSchemasFiltered(exclude []string) []ActionSchema {
 		}
 	}
 	// Sort for deterministic output
+	sort.Slice(schemas, func(i, j int) bool {
+		return schemas[i].Name < schemas[j].Name
+	})
+	return schemas
+}
+
+// GetSchemasByPredicate returns schemas for actions matching the predicate, sorted by name.
+func (r *Registry) GetSchemasByPredicate(allow func(name string, act Action) bool) []ActionSchema {
+	schemas := make([]ActionSchema, 0, len(r.actions))
+	for name, a := range r.actions {
+		if allow == nil || allow(name, a) {
+			schemas = append(schemas, a.GetSchema())
+		}
+	}
 	sort.Slice(schemas, func(i, j int) bool {
 		return schemas[i].Name < schemas[j].Name
 	})
