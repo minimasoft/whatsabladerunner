@@ -175,6 +175,23 @@ func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[s
 		if resp != nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 			resp.Body.Close()
+
+			// Fail fast on dead/invalid API tokens without wasting 36s of retries.
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				authErr := &llm.AuthError{
+					Provider:   "cerebras",
+					StatusCode: resp.StatusCode,
+					Message:    strings.TrimSpace(string(body)),
+				}
+				fmt.Printf("[Cerebras] Auth failure (HTTP %d): skipping retries.\n", resp.StatusCode)
+				if c.ErrorHandler != nil {
+					c.ErrorHandler(authErr)
+				}
+				logTag, _ := options["log_tag"].(string)
+				llm.LogLLM("cerebras", logTag, messages, nil)
+				return nil, authErr
+			}
+
 			lastErr = fmt.Errorf("HTTP %s: %s", resp.Status, string(body))
 		}
 
@@ -209,4 +226,46 @@ func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[s
 	logTag, _ := options["log_tag"].(string)
 	llm.LogLLM("cerebras", logTag, messages, nil)
 	return nil, finalErr
+}
+
+func (c *Client) modelsURL() string {
+	base := strings.TrimRight(c.BaseURL, "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return strings.TrimSuffix(base, "/chat/completions") + "/models"
+	}
+	return base + "/models"
+}
+
+// CheckAuth verifies whether the configured Cerebras API key is accepted by querying /models (0 completion tokens).
+func (c *Client) CheckAuth(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, c.modelsURL(), nil)
+	if err != nil {
+		return fmt.Errorf("failed to create auth check request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("cerebras auth check failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &llm.AuthError{
+			Provider:   "cerebras",
+			StatusCode: resp.StatusCode,
+			Message:    strings.TrimSpace(string(body)),
+		}
+	}
+	return fmt.Errorf("cerebras auth check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
 }

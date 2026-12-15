@@ -21,7 +21,8 @@ type ContactEntry struct {
 
 // GetContactsCtx returns all locally known contacts and (when connected) joined groups.
 func (a *App) GetContactsCtx(ctx context.Context) []ContactEntry {
-	if a.WhatsApp == nil {
+	wa := a.GetWhatsApp()
+	if wa == nil {
 		return []ContactEntry{}
 	}
 	if ctx == nil {
@@ -30,9 +31,9 @@ func (a *App) GetContactsCtx(ctx context.Context) []ContactEntry {
 
 	contacts := make([]ContactEntry, 0)
 
-	if a.WhatsApp.IsConnected() {
+	if wa.IsConnected() {
 		groupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		groups, err := a.WhatsApp.GetJoinedGroups(groupCtx)
+		groups, err := wa.GetJoinedGroups(groupCtx)
 		cancel()
 		if err == nil {
 			for _, g := range groups {
@@ -46,8 +47,8 @@ func (a *App) GetContactsCtx(ctx context.Context) []ContactEntry {
 		}
 	}
 
-	if a.WhatsApp.Store != nil && a.WhatsApp.Store.Contacts != nil {
-		allContacts, err := a.WhatsApp.Store.Contacts.GetAllContacts(ctx)
+	if wa.Store != nil && wa.Store.Contacts != nil {
+		allContacts, err := wa.Store.Contacts.GetAllContacts(ctx)
 		if err == nil {
 			for jid, info := range allContacts {
 				contacts = append(contacts, ContactEntry{
@@ -95,7 +96,8 @@ func (a *App) GetAllContactsJSON() string {
 }
 
 func (a *App) SearchContacts(query string) string {
-	if a.WhatsApp == nil || a.WhatsApp.Store == nil || a.WhatsApp.Store.Contacts == nil {
+	wa := a.GetWhatsApp()
+	if wa == nil || wa.Store == nil || wa.Store.Contacts == nil {
 		return "Error: Contacts store not available."
 	}
 
@@ -105,7 +107,7 @@ func (a *App) SearchContacts(query string) string {
 		return strings.Contains(strings.ToLower(s), queryLower)
 	}
 
-	allContacts, err := a.WhatsApp.Store.Contacts.GetAllContacts(a.rootCtx)
+	allContacts, err := wa.Store.Contacts.GetAllContacts(a.rootCtx)
 	if err == nil {
 		for jid, info := range allContacts {
 			if matches(info.PushName) || matches(info.FullName) || matches(info.BusinessName) || matches(jid.User) {
@@ -124,7 +126,7 @@ func (a *App) SearchContacts(query string) string {
 		}
 	}
 
-	groups, err := a.WhatsApp.GetJoinedGroups(a.rootCtx)
+	groups, err := wa.GetJoinedGroups(a.rootCtx)
 	if err == nil {
 		for _, g := range groups {
 			if matches(g.Name) || matches(g.Topic) {

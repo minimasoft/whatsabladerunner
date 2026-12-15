@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"whatsabladerunner/pkg/llm"
@@ -105,6 +106,19 @@ func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[s
 		if resp != nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 			resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				authErr := &llm.AuthError{
+					Provider:   "ollama",
+					StatusCode: resp.StatusCode,
+					Message:    strings.TrimSpace(string(body)),
+				}
+				if c.ErrorHandler != nil {
+					c.ErrorHandler(authErr)
+				}
+				logTag, _ := options["log_tag"].(string)
+				llm.LogLLM("ollama", logTag, messages, nil)
+				return nil, authErr
+			}
 			lastErr = fmt.Errorf("HTTP %s: %s", resp.Status, string(body))
 		}
 
@@ -131,4 +145,36 @@ func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[s
 	logTag, _ := options["log_tag"].(string)
 	llm.LogLLM("ollama", logTag, messages, nil)
 	return nil, finalErr
+}
+
+// CheckHealth probes the Ollama server via /api/tags.
+func (c *Client) CheckHealth(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/api/tags", nil)
+	if err != nil {
+		return fmt.Errorf("failed to create ollama health request: %w", err)
+	}
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ollama health check failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &llm.AuthError{
+			Provider:   "ollama",
+			StatusCode: resp.StatusCode,
+			Message:    strings.TrimSpace(string(body)),
+		}
+	}
+	return fmt.Errorf("ollama health check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
 }

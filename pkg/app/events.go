@@ -25,6 +25,62 @@ import (
 // HandleEvent is registered as the whatsmeow event handler.
 func (a *App) HandleEvent(evt interface{}) {
 	switch v := evt.(type) {
+	case *events.Connected:
+		a.onWhatsAppConnected()
+	case *events.Disconnected:
+		a.updateWAHealth(func(h *WhatsAppHealth) {
+			if h.AuthState == WAAuthConnected || h.AuthState == WAAuthConnecting {
+				h.AuthState = WAAuthDisconnected
+			}
+			h.LastEvent = "disconnected"
+		})
+		a.Activity.Publish("whatsapp.disconnected", "", "WhatsApp disconnected", nil)
+	case *events.LoggedOut:
+		a.handleLoggedOut(v.PermanentDisconnectDescription())
+	case *events.ConnectFailure:
+		if v.Reason.IsLoggedOut() {
+			a.handleLoggedOut(v.PermanentDisconnectDescription())
+			return
+		}
+		desc := v.PermanentDisconnectDescription()
+		fmt.Printf("[WhatsApp] Connect failure: %s\n", desc)
+		a.updateWAHealth(func(h *WhatsAppHealth) {
+			h.AuthState = WAAuthError
+			h.LastEvent = "connect_failure"
+			h.LastError = desc
+			h.Reason = v.Reason.String()
+		})
+		a.Activity.Publish("whatsapp.auth_error", "", desc, map[string]any{"reason": v.Reason.String()})
+	case *events.ClientOutdated:
+		desc := "WhatsApp client outdated (405) — upgrade whatsmeow"
+		fmt.Printf("[WhatsApp] %s\n", desc)
+		a.updateWAHealth(func(h *WhatsAppHealth) {
+			h.AuthState = WAAuthClientOutdated
+			h.LastEvent = "client_outdated"
+			h.LastError = desc
+		})
+		a.Activity.Publish("whatsapp.auth_error", "", desc, nil)
+	case *events.TemporaryBan:
+		desc := v.PermanentDisconnectDescription()
+		fmt.Printf("[WhatsApp] Temporary ban: %s\n", desc)
+		a.updateWAHealth(func(h *WhatsAppHealth) {
+			h.AuthState = WAAuthTempBanned
+			h.LastEvent = "temporary_ban"
+			h.LastError = desc
+		})
+		a.Activity.Publish("whatsapp.auth_error", "", desc, nil)
+	case *events.StreamReplaced:
+		desc := "WhatsApp stream replaced by another connection"
+		fmt.Printf("[WhatsApp] %s\n", desc)
+		a.updateWAHealth(func(h *WhatsAppHealth) {
+			h.AuthState = WAAuthStreamReplaced
+			h.LastEvent = "stream_replaced"
+			h.LastError = desc
+		})
+		a.Activity.Publish("whatsapp.auth_error", "", desc, nil)
+	case *events.StreamError:
+		fmt.Printf("[WhatsApp] Stream error: code=%s\n", v.Code)
+		a.Activity.Publish("whatsapp.stream_error", "", fmt.Sprintf("WhatsApp stream error: %s", v.Code), map[string]any{"code": v.Code})
 	case *events.Message:
 		a.spawn("event-message", func(ctx context.Context) {
 			a.handleMessage(ctx, v)
@@ -165,13 +221,13 @@ func (a *App) handleSelfChat(ctx context.Context, v *events.Message, msgText str
 			if err := withheld.Replay(); err != nil {
 				fmt.Printf("[LET IT BE] Replay failed: %v\n", err)
 			}
-			if a.WhatsApp != nil {
-				_, _ = whatsapp.SendWithStealth(ctx, a.WhatsApp, v.Info.Chat, &waProto.Message{
+			if wa := a.GetWhatsApp(); wa != nil {
+				_, _ = whatsapp.SendWithStealth(ctx, wa, v.Info.Chat, &waProto.Message{
 					Conversation: proto.String(fmt.Sprintf("[Blady][Watcher] : Action #%d released.", withheld.ID)),
 				})
 			}
-		} else if a.WhatsApp != nil {
-			_, _ = whatsapp.SendWithStealth(ctx, a.WhatsApp, v.Info.Chat, &waProto.Message{
+		} else if wa := a.GetWhatsApp(); wa != nil {
+			_, _ = whatsapp.SendWithStealth(ctx, wa, v.Info.Chat, &waProto.Message{
 				Conversation: proto.String("[Blady][Watcher] : No blocked action to release."),
 			})
 		}
@@ -180,8 +236,8 @@ func (a *App) handleSelfChat(ctx context.Context, v *events.Message, msgText str
 
 	chatID := v.Info.Chat.String()
 	replyFunc := func(msg string) {
-		if a.WhatsApp != nil {
-			if _, err := whatsapp.SendWithStealth(ctx, a.WhatsApp, v.Info.Chat, &waProto.Message{
+		if wa := a.GetWhatsApp(); wa != nil {
+			if _, err := whatsapp.SendWithStealth(ctx, wa, v.Info.Chat, &waProto.Message{
 				Conversation: proto.String(msg),
 			}); err != nil {
 				fmt.Printf("Failed to send Batata message: %v\n", err)
@@ -202,8 +258,8 @@ func (a *App) handleSelfChat(ctx context.Context, v *events.Message, msgText str
 
 	a.ConvManager.StartWorkflow(chatID, func(wfCtx context.Context) {
 		sendFunc := func(msg string) {
-			if a.WhatsApp != nil {
-				resp, err := whatsapp.SendWithStealth(wfCtx, a.WhatsApp, v.Info.Chat, &waProto.Message{
+			if wa := a.GetWhatsApp(); wa != nil {
+				resp, err := whatsapp.SendWithStealth(wfCtx, wa, v.Info.Chat, &waProto.Message{
 					Conversation: proto.String(msg),
 				})
 				if err != nil {
@@ -215,9 +271,9 @@ func (a *App) handleSelfChat(ctx context.Context, v *events.Message, msgText str
 		}
 
 		sendMasterFunc := func(msg string) {
-			if a.WhatsApp != nil {
+			if wa := a.GetWhatsApp(); wa != nil {
 				targetJID := v.Info.Sender.ToNonAD()
-				if _, err := whatsapp.SendWithStealth(wfCtx, a.WhatsApp, targetJID, &waProto.Message{
+				if _, err := whatsapp.SendWithStealth(wfCtx, wa, targetJID, &waProto.Message{
 					Conversation: proto.String(msg),
 				}); err != nil {
 					fmt.Printf("Failed to send master message: %v\n", err)
@@ -275,9 +331,9 @@ func (a *App) handleExternalChat(ctx context.Context, v *events.Message, msgText
 			}
 
 			sendToContact := func(msg string) {
-				if a.WhatsApp != nil {
+				if wa := a.GetWhatsApp(); wa != nil {
 					contactJID, _ := types.ParseJID(chatJID)
-					resp, err := whatsapp.SendWithStealth(runCtx, a.WhatsApp, contactJID, &waProto.Message{
+					resp, err := whatsapp.SendWithStealth(runCtx, wa, contactJID, &waProto.Message{
 						Conversation: proto.String(msg),
 					})
 					if err != nil {

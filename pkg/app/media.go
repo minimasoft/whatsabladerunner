@@ -13,12 +13,17 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"whatsabladerunner/pkg/history"
+	"whatsabladerunner/pkg/llm"
 	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/transcription"
 	"whatsabladerunner/pkg/whatsapp"
 )
 
 func (a *App) downloadMedia(ctx context.Context, msg *events.Message) ([]byte, string, string, error) {
+	wa := a.GetWhatsApp()
+	if wa == nil {
+		return nil, "", "", fmt.Errorf("whatsapp client not available")
+	}
 	var (
 		data  []byte
 		err   error
@@ -27,19 +32,19 @@ func (a *App) downloadMedia(ctx context.Context, msg *events.Message) ([]byte, s
 	)
 
 	if msg.Message.ImageMessage != nil {
-		data, err = a.WhatsApp.Download(ctx, msg.Message.ImageMessage)
+		data, err = wa.Download(ctx, msg.Message.ImageMessage)
 		ext = "jpg"
 		mtype = "image"
 	} else if msg.Message.VideoMessage != nil {
-		data, err = a.WhatsApp.Download(ctx, msg.Message.VideoMessage)
+		data, err = wa.Download(ctx, msg.Message.VideoMessage)
 		ext = "mp4"
 		mtype = "video"
 	} else if msg.Message.AudioMessage != nil {
-		data, err = a.WhatsApp.Download(ctx, msg.Message.AudioMessage)
+		data, err = wa.Download(ctx, msg.Message.AudioMessage)
 		ext = "ogg"
 		mtype = "audio"
 	} else if msg.Message.DocumentMessage != nil {
-		data, err = a.WhatsApp.Download(ctx, msg.Message.DocumentMessage)
+		data, err = wa.Download(ctx, msg.Message.DocumentMessage)
 		mtype = "docs"
 		ext = safety.SanitizeMediaExt(msg.Message.DocumentMessage.GetMimetype())
 	} else {
@@ -99,8 +104,8 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 	transcribed := false
 	if mtype == "audio" && cfg.TranscriptionServer != "" {
 		fmt.Println("Start transcription...")
-		if isSelfChat && a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
-			_, _ = whatsapp.SendWithStealth(ctx, a.WhatsApp, a.WhatsApp.Store.ID.ToNonAD(), &waProto.Message{
+		if wa := a.GetWhatsApp(); isSelfChat && wa != nil && wa.Store != nil && wa.Store.ID != nil {
+			_, _ = whatsapp.SendWithStealth(ctx, wa, wa.Store.ID.ToNonAD(), &waProto.Message{
 				Conversation: proto.String("🎙️ Transcribing audio..."),
 			})
 		}
@@ -108,6 +113,10 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 		transcript, err := transcription.Transcribe(cfg.TranscriptionServer, cfg.TranscriptionServerKey, cfg.TranscriptionModel, data, fmt.Sprintf("%d.%s", mediaID, ext))
 		if err != nil {
 			fmt.Printf("Transcription failed: %v\n", err)
+			if llm.IsAuthError(err) {
+				fmt.Printf("[Transcription] DEAD API KEY DETECTED: %v\n", err)
+				a.Activity.Publish("transcription.auth_error", v.Info.Chat.String(), "Transcription API token rejected (HTTP 401/403)", nil)
+			}
 			mediaRef += "\n[Transcription Failed]"
 		} else {
 			transcribed = true
@@ -125,10 +134,10 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 		"transcribed": transcribed,
 	})
 
-	if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
-		selfJID := a.WhatsApp.Store.ID.ToNonAD()
+	if wa := a.GetWhatsApp(); wa != nil && wa.Store != nil && wa.Store.ID != nil {
+		selfJID := wa.Store.ID.ToNonAD()
 		replyFunc := func(msg string) {
-			_, _ = whatsapp.SendWithStealth(ctx, a.WhatsApp, selfJID, &waProto.Message{
+			_, _ = whatsapp.SendWithStealth(ctx, wa, selfJID, &waProto.Message{
 				Conversation: proto.String(msg),
 			})
 		}
@@ -156,8 +165,8 @@ func (a *App) checkMediaAccess(targetChatID string, mediaID int64) error {
 	if info.ChatJID == targetChatID {
 		return nil
 	}
-	if a.WhatsApp != nil && a.WhatsApp.Store != nil && a.WhatsApp.Store.ID != nil {
-		selfJID := a.WhatsApp.Store.ID.ToNonAD().String()
+	if wa := a.GetWhatsApp(); wa != nil && wa.Store != nil && wa.Store.ID != nil {
+		selfJID := wa.Store.ID.ToNonAD().String()
 		if info.ChatJID == selfJID {
 			return nil
 		}
@@ -166,7 +175,8 @@ func (a *App) checkMediaAccess(targetChatID string, mediaID int64) error {
 }
 
 func (a *App) SendMedia(chatJID string, mediaID int64) {
-	if a.WhatsApp == nil {
+	wa := a.GetWhatsApp()
+	if wa == nil {
 		return
 	}
 
@@ -178,10 +188,10 @@ func (a *App) SendMedia(chatJID string, mediaID int64) {
 
 	var target types.JID
 	if chatJID == "master" || chatJID == "" {
-		if a.WhatsApp.Store.ID == nil {
+		if wa.Store == nil || wa.Store.ID == nil {
 			return
 		}
-		target = a.WhatsApp.Store.ID.ToNonAD()
+		target = wa.Store.ID.ToNonAD()
 	} else {
 		target, err = types.ParseJID(chatJID)
 		if err != nil {
@@ -223,7 +233,7 @@ func (a *App) SendMedia(chatJID string, mediaID int64) {
 		mtype = whatsmeow.MediaDocument
 	}
 
-	resp, err := a.WhatsApp.Upload(a.rootCtx, data, mtype)
+	resp, err := wa.Upload(a.rootCtx, data, mtype)
 	if err != nil {
 		fmt.Printf("Failed to upload media: %v\n", err)
 		return
@@ -273,7 +283,7 @@ func (a *App) SendMedia(chatJID string, mediaID int64) {
 		}
 	}
 
-	_, err = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, target, msg)
+	_, err = whatsapp.SendWithStealth(a.rootCtx, wa, target, msg)
 	if err != nil {
 		fmt.Printf("Failed to send media message to %s: %v\n", target, err)
 	} else {

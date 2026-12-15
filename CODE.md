@@ -18,7 +18,7 @@ The project is structured as a Go application with modular internal packages loc
 
 **Application Wiring & Lifecycle Orchestrator.**
 
-- **Purpose**: Replaces package-level globals with a dependency-injected `App` struct managing bounded concurrency (`sem`), panic recovery, graceful shutdown draining (`Shutdown`), WhatsApp event routing (`events.go`), media download/upload & access scoping (`media.go`), contact lookup (`contacts.go`), task lifecycle/scheduling (`tasks.go`), and a live bounded activity event hub (`activity.go`).
+- **Purpose**: Replaces package-level globals with a dependency-injected `App` struct managing bounded concurrency (`sem`), panic recovery, graceful shutdown draining (`Shutdown`), WhatsApp event routing (`events.go`), session lifecycle & automatic dead-session QR recovery (`session.go`), WhatsApp/LLM auth health tracking (`health.go`), media download/upload & access scoping (`media.go`), contact lookup (`contacts.go`), task lifecycle/scheduling (`tasks.go`), and a live bounded activity event hub (`activity.go`).
 
 #### [`pkg/safety`](./pkg/safety)
 
@@ -62,7 +62,7 @@ The project is structured as a Go application with modular internal packages loc
 
 **LLM Client Interface & Providers.**
 
-- **Purpose**: Context-aware `llm.Client` interface (`Chat(ctx, messages, options)`), provider implementations (`cerebras`, `ollama`) with cancellable retries, and secret-redacting `0600` LLM logging (`pkg/llm/logger.go`, disable via `BLADY_LOG_LLM=0`).
+- **Purpose**: Context-aware `llm.Client` interface (`Chat(ctx, messages, options)`), typed `llm.AuthError` for fast-fail `401`/`403` dead-token detection, provider implementations (`cerebras`, `ollama`) with cancellable retries and auth/health probes (`CheckAuth`/`CheckHealth`), and secret-redacting `0600` LLM logging (`pkg/llm/logger.go`, disable via `BLADY_LOG_LLM=0`).
 
 #### [`pkg/history`](./pkg/history)
 
@@ -110,7 +110,7 @@ The project is structured as a Go application with modular internal packages loc
 
 **Read-Only Web Inspector Service.**
 
-- **Purpose**: Localhost-bound (`127.0.0.1:8787` by default, configurable via `-web-addr`/`BLADY_WEB_ADDR`, optional `BLADY_WEB_TOKEN` auth) HTTP server with a read-only JSON + SSE API (`api.go`) and an embedded zero-dependency dashboard (`static/`) to inspect runtime status, sanitized config, action policy matrix, contacts, chat history, media/transcripts, tasks, behaviors, watcher rules, withheld actions, LLM logs, and live rendered prompt previews.
+- **Purpose**: Localhost-bound (`127.0.0.1:8787` by default, configurable via `-web-addr`/`BLADY_WEB_ADDR`, optional `BLADY_WEB_TOKEN` auth) HTTP server with a read-only JSON + SSE API (`api.go`, including live `/api/whatsapp/qr.png` pairing QR and auth health banners) and an embedded zero-dependency dashboard (`static/`) to inspect runtime status, sanitized config, action policy matrix, contacts, chat history, media/transcripts, tasks, behaviors, watcher rules, withheld actions, LLM logs, and live rendered prompt previews.
 
 ---
 

@@ -100,6 +100,12 @@
     if (wa.connected && wa.logged_in) {
       pillWA.textContent = 'WA: Connected';
       pillWA.className = 'pill ok';
+    } else if (wa.qr_available || wa.auth_state === 'qr_required') {
+      pillWA.textContent = 'WA: Scan QR';
+      pillWA.className = 'pill warn';
+    } else if (['logged_out', 'auth_error', 'client_outdated', 'temp_banned', 'stream_replaced'].includes(wa.auth_state)) {
+      pillWA.textContent = 'WA: ' + wa.auth_state;
+      pillWA.className = 'pill err';
     } else if (wa.available) {
       pillWA.textContent = 'WA: Offline';
       pillWA.className = 'pill warn';
@@ -110,7 +116,38 @@
 
     const llm = status.llm || {};
     document.getElementById('sidebar-llm').textContent =
-      `Brain: ${llm.provider || 'None'}${llm.model ? ' / ' + llm.model : ''}`;
+      `Brain: ${llm.provider || 'None'}${llm.model ? ' / ' + llm.model : ''}${llm.auth_dead ? ' [DEAD TOKEN]' : ''}`;
+
+    const alerts = [];
+    if (wa.qr_available) {
+      alerts.push(`
+        <div class="alert-banner warn qr-box">
+          <img src="/api/whatsapp/qr.png?t=${Date.now()}" alt="WhatsApp QR Login">
+          <div>
+            <div class="strong">WhatsApp Login Required</div>
+            <div class="small muted mt-sm">Scan this QR code in WhatsApp → Linked Devices → Link a Device.</div>
+            ${wa.qr_expires_at ? `<div class="mono small muted mt-sm">Expires: ${esc(fmtTime(wa.qr_expires_at))}</div>` : ''}
+          </div>
+        </div>
+      `);
+    } else if (['logged_out', 'auth_error', 'client_outdated', 'temp_banned', 'stream_replaced'].includes(wa.auth_state)) {
+      alerts.push(`
+        <div class="alert-banner err">
+          <div class="strong">WhatsApp Session Issue (${esc(wa.auth_state)})</div>
+          <div class="small mt-sm">${esc(wa.last_error || 'WhatsApp authentication failed.')}</div>
+        </div>
+      `);
+    }
+    if (llm.auth_dead) {
+      alerts.push(`
+        <div class="alert-banner err">
+          <div class="strong">Dead LLM API Token (${esc(llm.provider || 'LLM')})</div>
+          <div class="small mt-sm">${esc(llm.last_error || 'Authentication failed (HTTP 401/403). Update your key via "Batata help" or config/batata.json.')}</div>
+        </div>
+      `);
+    }
+    const alertsEl = document.getElementById('overview-alerts');
+    if (alertsEl) alertsEl.innerHTML = alerts.join('');
 
     const rt = status.runtime || {};
     document.getElementById('overview-uptime').textContent =
@@ -513,6 +550,9 @@
       try {
         const evt = JSON.parse(e.data);
         prependActivity(evt);
+        if (['whatsapp.qr', 'whatsapp.connected', 'whatsapp.logged_out', 'whatsapp.auth_error', 'whatsapp.paired', 'llm.auth_error', 'llm.reinit'].includes(evt.type)) {
+          if (state.activeTab === 'overview') loadOverview();
+        }
       } catch (_) {}
     });
     es.onerror = () => {

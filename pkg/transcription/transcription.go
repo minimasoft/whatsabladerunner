@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"whatsabladerunner/pkg/llm"
 )
 
 // Transcribe sends audio data to an OpenAI-compatible transcription server
@@ -75,6 +77,13 @@ func Transcribe(serverURL, apiKey, model string, audioData []byte, filename stri
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return "", &llm.AuthError{
+				Provider:   "transcription",
+				StatusCode: resp.StatusCode,
+				Message:    strings.TrimSpace(string(respBody)),
+			}
+		}
 		if resp.StatusCode == http.StatusNotFound && strings.Contains(string(respBody), "not installed locally") {
 			// Trigger download in background
 			go func() {
@@ -138,6 +147,13 @@ func EnsureModelDownloaded(serverURL, apiKey, model string) error {
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusCreated {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return &llm.AuthError{
+				Provider:   "transcription",
+				StatusCode: resp.StatusCode,
+				Message:    strings.TrimSpace(string(respBody)),
+			}
+		}
 		return fmt.Errorf("download trigger error: %s - %s (URL: %s)", resp.Status, string(respBody), targetURL)
 	}
 

@@ -50,6 +50,15 @@ type App struct {
 	browserSig        string
 	activeLLMProvider string
 	activeLLMModel    string
+	waHealth          WhatsAppHealth
+	llmHealth         LLMHealth
+
+	waMu             sync.RWMutex
+	newClientFactory func() (*whatsmeow.Client, error)
+
+	repairMu        sync.Mutex
+	repairing       bool
+	postConnectDone bool
 
 	rootCtx context.Context
 	cancel  context.CancelFunc
@@ -78,15 +87,18 @@ func New(waClient *whatsmeow.Client, historyStore *history.HistoryStore, configD
 		ConfigDir:   configDir,
 		StartedAt:   time.Now(),
 		Activity:    NewActivityHub(200),
+		waHealth:    WhatsAppHealth{AuthState: WAAuthInitializing, UpdatedAt: time.Now()},
+		llmHealth:   LLMHealth{Status: "unconfigured"},
 		rootCtx:     ctx,
 		cancel:      cancel,
 		sem:         make(chan struct{}, maxConcurrentJobs),
 	}
 
 	sendMaster := func(msg string) {
-		if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
-			ownJID := a.WhatsApp.Store.ID.ToNonAD()
-			_, err := whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, ownJID, &waProto.Message{
+		wa := a.GetWhatsApp()
+		if wa != nil && wa.Store != nil && wa.Store.ID != nil {
+			ownJID := wa.Store.ID.ToNonAD()
+			_, err := whatsapp.SendWithStealth(a.rootCtx, wa, ownJID, &waProto.Message{
 				Conversation: proto.String(msg),
 			})
 			if err != nil {
@@ -175,8 +187,8 @@ func (a *App) Shutdown(timeout time.Duration) {
 		fmt.Println("[App] Shutdown timed out waiting for background workers")
 	}
 
-	if a.WhatsApp != nil {
-		a.WhatsApp.Disconnect()
+	if wa := a.GetWhatsApp(); wa != nil {
+		wa.Disconnect()
 	}
 	if a.History != nil {
 		_ = a.History.Close()
@@ -220,15 +232,22 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 
 	errorHandler := func(err error) {
 		fmt.Printf("LLM Error Handler triggered: %v\n", err)
+		a.RecordLLMError(err)
+		if llm.IsAuthError(err) {
+			a.Activity.Publish("llm.auth_error", "", fmt.Sprintf("LLM authentication failed: %s", llm.ScrubSecrets(err.Error())), nil)
+		}
 		a.Batata.ReportLLMError(err, func(msg string) {
-			if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
-				selfJID := a.WhatsApp.Store.ID.ToNonAD()
-				_, _ = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, selfJID, &waProto.Message{
+			wa := a.GetWhatsApp()
+			if wa != nil && wa.IsConnected() && wa.Store != nil && wa.Store.ID != nil {
+				selfJID := wa.Store.ID.ToNonAD()
+				_, _ = whatsapp.SendWithStealth(a.rootCtx, wa, selfJID, &waProto.Message{
 					Conversation: proto.String(msg),
 				})
 			}
 		})
 	}
+
+	var authProbe func(ctx context.Context) error
 
 	switch cfg.BrainProvider {
 	case "cerebras":
@@ -250,6 +269,7 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 		} else {
 			client.ErrorHandler = errorHandler
 			newClient = client
+			authProbe = client.CheckAuth
 		}
 	case "ollama":
 		host := cfg.OllamaHost
@@ -276,24 +296,59 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 		client := ollama.NewClient(fullURL, model)
 		client.ErrorHandler = errorHandler
 		newClient = client
+		authProbe = client.CheckHealth
 	default:
 		fmt.Println("LLM Provider is NONE.")
 		providerName = "None"
 	}
 
 	if a.Bot != nil {
-		a.Bot.SetClient(newClient)
+		if newClient != nil {
+			a.Bot.SetClient(&trackedLLMClient{app: a, inner: newClient})
+		} else {
+			a.Bot.SetClient(nil)
+		}
 	}
 
 	a.stateMu.Lock()
 	a.activeLLMProvider = providerName
 	a.activeLLMModel = modelName
+	a.llmHealth.Provider = providerName
+	a.llmHealth.Model = modelName
+	a.llmHealth.AuthDead = false
+	a.llmHealth.LastError = ""
+	if newClient == nil {
+		a.llmHealth.Status = "unconfigured"
+	} else {
+		a.llmHealth.Status = "checking"
+	}
 	a.stateMu.Unlock()
 
 	a.Activity.Publish("llm.reinit", "", fmt.Sprintf("LLM initialized: %s (%s)", providerName, modelName), map[string]any{
 		"provider": providerName,
 		"model":    modelName,
 	})
+
+	if authProbe != nil {
+		probeFn := authProbe
+		pName := providerName
+		a.spawn("llm-auth-check", func(ctx context.Context) {
+			if err := probeFn(ctx); err != nil {
+				a.RecordLLMError(err)
+				if llm.IsAuthError(err) {
+					fmt.Printf("[LLM] DEAD TOKEN DETECTED (%s): %v\n", pName, err)
+					a.Activity.Publish("llm.auth_error", "", fmt.Sprintf("Dead %s API token detected: %s", pName, llm.ScrubSecrets(err.Error())), map[string]any{
+						"provider": pName,
+					})
+					errorHandler(err)
+				} else {
+					fmt.Printf("[LLM] Startup health check warning (%s): %v\n", pName, err)
+				}
+			} else {
+				a.RecordLLMSuccess()
+			}
+		})
+	}
 
 	if !notifyJID.IsEmpty() && cfg.BrainProvider != "none" {
 		msgTemplate := batata.GetString(cfg.Language, func(s batata.Strings) string { return s.BladyRunning })
@@ -305,8 +360,8 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 			case <-ctx.Done():
 				return
 			}
-			if a.WhatsApp != nil {
-				if _, err := whatsapp.SendWithStealth(ctx, a.WhatsApp, notifyJID, &waProto.Message{
+			if wa := a.GetWhatsApp(); wa != nil {
+				if _, err := whatsapp.SendWithStealth(ctx, wa, notifyJID, &waProto.Message{
 					Conversation: proto.String(msgText),
 				}); err != nil {
 					fmt.Printf("Failed to send Blady activation message: %v\n", err)
@@ -318,14 +373,17 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 
 // StartPostConnectSetup checks if Batata setup is needed after WhatsApp connects.
 func (a *App) StartPostConnectSetup() {
-	if a.WhatsApp == nil || a.WhatsApp.Store.ID == nil {
+	wa := a.GetWhatsApp()
+	if wa == nil || wa.Store == nil || wa.Store.ID == nil {
 		return
 	}
-	selfJID := a.WhatsApp.Store.ID.ToNonAD()
+	selfJID := wa.Store.ID.ToNonAD()
 	sendToSelf := func(msg string) {
-		_, _ = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, selfJID, &waProto.Message{
-			Conversation: proto.String(msg),
-		})
+		if cur := a.GetWhatsApp(); cur != nil {
+			_, _ = whatsapp.SendWithStealth(a.rootCtx, cur, selfJID, &waProto.Message{
+				Conversation: proto.String(msg),
+			})
+		}
 	}
 
 	if _, err := os.Stat(a.Batata.ConfigPath); os.IsNotExist(err) {

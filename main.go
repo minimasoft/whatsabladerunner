@@ -11,7 +11,6 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/mdp/qrterminal/v3"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -65,6 +64,10 @@ func main() {
 	}
 
 	application := app.New(client, historyStore, "config")
+	application.SetClientFactory(func() (*whatsmeow.Client, error) {
+		newDevice := container.NewDevice()
+		return whatsmeow.NewClient(newDevice, clientLog), nil
+	})
 	client.AddEventHandler(application.HandleEvent)
 
 	// Configure browser signature to avoid fingerprinting
@@ -90,26 +93,9 @@ func main() {
 		}
 	}
 
-	if client.Store.ID == nil {
-		fmt.Println("No ID stored, new login")
-		qrChan, _ := client.GetQRChannel(ctx)
-		if err := client.Connect(); err != nil {
-			panic(err)
-		}
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else {
-				fmt.Println("Login event:", evt.Event)
-			}
-		}
-	} else {
-		if err := client.Connect(); err != nil {
-			panic(err)
-		}
+	if err := application.StartWhatsAppSession(); err != nil {
+		fmt.Printf("[WhatsApp] Initial connect failed: %v\n", err)
 	}
-
-	application.StartPostConnectSetup()
 	application.StartScheduledTasksTicker()
 
 	sigCh := make(chan os.Signal, 1)

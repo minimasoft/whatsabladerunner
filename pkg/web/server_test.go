@@ -327,3 +327,52 @@ func TestInspectorSSEStreaming(t *testing.T) {
 		t.Fatalf("SSE failed: gotConnected=%v gotActivity=%v", gotConnected, gotActivity)
 	}
 }
+
+func TestInspectorWhatsAppQRAndAuthHealth(t *testing.T) {
+	srv, application, _ := setupTestServer(t, "")
+	h := srv.Handler()
+
+	// No QR active -> 404
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/whatsapp/qr.png", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when no QR active, got %d", rec.Code)
+	}
+
+	// Set active QR + dead LLM token
+	exp := time.Now().Add(30 * time.Second)
+	application.SetQRCode("2@test-whatsapp-qr-payload-12345", &exp)
+	application.RecordLLMError(&llm.AuthError{Provider: "cerebras", StatusCode: 401, Message: "invalid api key"})
+
+	// QR PNG endpoint -> 200 image/png with PNG magic header
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/whatsapp/qr.png", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for QR PNG, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("expected image/png, got %q", rec.Header().Get("Content-Type"))
+	}
+	if !bytes.HasPrefix(rec.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("response body does not start with PNG magic bytes")
+	}
+
+	// /api/status reports qr_available and llm.auth_dead
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status: %d", rec.Code)
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	wa := status["whatsapp"].(map[string]any)
+	if wa["qr_available"] != true || wa["auth_state"] != app.WAAuthQRRequired {
+		t.Fatalf("unexpected whatsapp status: %+v", wa)
+	}
+	llmMap := status["llm"].(map[string]any)
+	if llmMap["auth_dead"] != true || llmMap["status"] != "auth_error" {
+		t.Fatalf("unexpected llm status: %+v", llmMap)
+	}
+}

@@ -60,6 +60,7 @@ func NewServer(a *app.App, cfg Config) *Server {
 
 	// Read-only inspection API
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/whatsapp/qr.png", s.handleWhatsAppQR)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /api/contacts", s.handleContacts)
 	mux.HandleFunc("GET /api/chats", s.handleChats)

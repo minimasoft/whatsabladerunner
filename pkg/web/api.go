@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"rsc.io/qr"
+
 	"whatsabladerunner/pkg/app"
 	"whatsabladerunner/pkg/behaviors"
 	"whatsabladerunner/pkg/bot"
@@ -63,22 +65,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	a := s.app
 	activeWorkers, workerCap := a.WorkerStats()
 	llmProvider, llmModel := a.ActiveLLM()
+	waHealth := a.WhatsAppStatus()
+	llmHealth := a.LLMStatus()
+	wa := a.GetWhatsApp()
 
 	waStatus := map[string]any{
-		"available":         a.WhatsApp != nil,
+		"available":         wa != nil,
 		"connected":         false,
 		"logged_in":         false,
 		"self_jid":          "",
 		"push_name":         "",
 		"browser_signature": a.BrowserSignature(),
+		"auth_state":        waHealth.AuthState,
+		"last_event":        waHealth.LastEvent,
+		"last_error":        waHealth.LastError,
+		"reason":            waHealth.Reason,
+		"qr_available":      waHealth.QRAvailable,
+		"qr_expires_at":     waHealth.QRExpiresAt,
 	}
-	if a.WhatsApp != nil {
-		waStatus["connected"] = a.WhatsApp.IsConnected()
-		waStatus["logged_in"] = a.WhatsApp.IsLoggedIn()
-		if a.WhatsApp.Store != nil {
-			waStatus["push_name"] = a.WhatsApp.Store.PushName
-			if a.WhatsApp.Store.ID != nil {
-				waStatus["self_jid"] = a.WhatsApp.Store.ID.ToNonAD().String()
+	if wa != nil {
+		waStatus["connected"] = wa.IsConnected()
+		waStatus["logged_in"] = wa.IsLoggedIn()
+		if wa.Store != nil {
+			waStatus["push_name"] = wa.Store.PushName
+			if wa.Store.ID != nil {
+				waStatus["self_jid"] = wa.Store.ID.ToNonAD().String()
 			}
 		}
 	}
@@ -97,6 +108,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"model":              llmModel,
 		"client_initialized": a.Bot != nil && a.Bot.GetClient() != nil,
 		"logging_enabled":    llm.IsLoggingEnabled(),
+		"status":             llmHealth.Status,
+		"auth_dead":          llmHealth.AuthDead,
+		"last_error":         llmHealth.LastError,
+		"last_error_at":      llmHealth.LastErrorAt,
+		"last_ok_at":         llmHealth.LastOKAt,
+		"last_checked_at":    llmHealth.LastCheckedAt,
 	}
 
 	activeConvs := a.ConvManager.ActiveConversations()
@@ -1009,6 +1026,24 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"events": s.app.Activity.Recent(limit),
 	})
+}
+
+func (s *Server) handleWhatsAppQR(w http.ResponseWriter, r *http.Request) {
+	code, _, ok := s.app.CurrentQR()
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "no active WhatsApp QR code")
+		return
+	}
+	qrCode, err := qr.Encode(code, qr.L)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to encode QR: %v", err))
+		return
+	}
+	pngBytes := qrCode.PNG()
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pngBytes)
 }
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {

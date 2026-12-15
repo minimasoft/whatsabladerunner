@@ -16,8 +16,8 @@ import (
 
 func (a *App) makeContactSenders(contactJID types.JID, chatID string) (func(string), func(string, string)) {
 	sendToContact := func(msg string) {
-		if a.WhatsApp != nil {
-			resp, err := whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, contactJID, &waProto.Message{
+		if wa := a.GetWhatsApp(); wa != nil {
+			resp, err := whatsapp.SendWithStealth(a.rootCtx, wa, contactJID, &waProto.Message{
 				Conversation: proto.String(msg),
 			})
 			if err != nil {
@@ -29,17 +29,17 @@ func (a *App) makeContactSenders(contactJID types.JID, chatID string) (func(stri
 	}
 
 	sendButtonResponse := func(displayText, buttonID string) {
-		if a.WhatsApp != nil {
+		if wa := a.GetWhatsApp(); wa != nil {
 			if buttonID == "" {
 				if rd, rb, found := a.Buttons.Resolve(chatID, displayText); found {
 					displayText = rd
 					buttonID = rb
 				}
 			}
-			msgID, err := a.Buttons.SendResponse(a.rootCtx, a.WhatsApp, chatID, displayText, buttonID)
+			msgID, err := a.Buttons.SendResponse(a.rootCtx, wa, chatID, displayText, buttonID)
 			if err != nil {
 				fmt.Printf("[ButtonResponse] Failed (Task), falling back to text: %v\n", err)
-				_, _ = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, contactJID, &waProto.Message{Conversation: proto.String(displayText)})
+				_, _ = whatsapp.SendWithStealth(a.rootCtx, wa, contactJID, &waProto.Message{Conversation: proto.String(displayText)})
 			} else {
 				_ = a.History.SaveMessage(msgID, chatID, "Me", displayText, time.Now(), true)
 			}
