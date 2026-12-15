@@ -51,6 +51,9 @@ func (a *App) makeContactSenders(contactJID types.JID, chatID string) (func(stri
 
 func (a *App) StartTask(task *tasks.Task) {
 	fmt.Printf("[TaskManager] Starting task %d for contact %s\n", task.ID, task.Contact)
+	a.Activity.Publish("task.started", task.Contact, fmt.Sprintf("Started task #%d: %s", task.ID, truncatePreview(task.Objective, 100)), map[string]any{
+		"task_id": task.ID,
+	})
 
 	contactJID, err := types.ParseJID(task.Contact)
 	if err != nil {
@@ -79,6 +82,9 @@ func (a *App) StartTask(task *tasks.Task) {
 
 func (a *App) ResumeTask(task *tasks.Task) {
 	fmt.Printf("[TaskManager] Resuming task %d for contact %s\n", task.ID, task.Contact)
+	a.Activity.Publish("task.resumed", task.Contact, fmt.Sprintf("Resumed task #%d: %s", task.ID, truncatePreview(task.Objective, 100)), map[string]any{
+		"task_id": task.ID,
+	})
 
 	contactJID, err := types.ParseJID(task.Contact)
 	if err != nil {

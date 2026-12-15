@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -69,4 +70,16 @@ func (cm *ConversationManager) ActiveCount() int {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	return len(cm.activeContexts)
+}
+
+// ActiveConversations returns a sorted slice of currently active conversation IDs.
+func (cm *ConversationManager) ActiveConversations() []string {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	ids := make([]string, 0, len(cm.activeContexts))
+	for id := range cm.activeContexts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }

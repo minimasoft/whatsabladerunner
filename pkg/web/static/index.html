@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Blady Inspector — whatsabladerunner</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="auth-overlay" class="overlay hidden">
+    <div class="auth-card">
+      <div class="brand-title">BLADY // INSPECTOR</div>
+      <p class="muted">Enter your <code>BLADY_WEB_TOKEN</code> to inspect this instance.</p>
+      <form id="auth-form">
+        <input id="auth-token-input" type="password" placeholder="Access token" autocomplete="current-password" required>
+        <button type="submit" class="btn primary">Unlock</button>
+      </form>
+      <div id="auth-error" class="error-text hidden"></div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-title">BLADY <span class="accent">//</span> INSPECTOR</div>
+        <div class="status-pills">
+          <span id="pill-wa" class="pill warn">WA: ...</span>
+          <span id="pill-sse" class="pill muted">SSE: ...</span>
+        </div>
+        <div id="sidebar-llm" class="sidebar-meta">Brain: ...</div>
+      </div>
+
+      <nav class="nav" id="nav-tabs">
+        <button class="nav-item active" data-tab="overview">Overview</button>
+        <button class="nav-item" data-tab="chats">Chats &amp; History</button>
+        <button class="nav-item" data-tab="contacts">Contacts &amp; Groups</button>
+        <button class="nav-item" data-tab="tasks">Tasks &amp; Behaviors</button>
+        <button class="nav-item" data-tab="safety">Safety &amp; Policy</button>
+        <button class="nav-item" data-tab="prompts">Prompt Inspector</button>
+        <button class="nav-item" data-tab="media">Media Gallery</button>
+        <button class="nav-item" data-tab="logs">LLM Logs</button>
+        <button class="nav-item" data-tab="config">Configuration</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-refresh" class="btn small">Refresh</button>
+        <button id="btn-logout" class="btn small danger hidden">Lock</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="panel-header">
+          <h1>System Overview</h1>
+          <span id="overview-uptime" class="muted mono"></span>
+        </div>
+        <div id="overview-cards" class="card-grid"></div>
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h2>Deterministic Guard &amp; Workflows</h2>
+            </div>
+            <div id="overview-guard"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2>Live Activity Feed</h2>
+              <span class="muted small">Real-time SSE</span>
+            </div>
+            <div id="activity-feed" class="activity-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CHATS & HISTORY -->
+      <section id="tab-chats" class="tab-panel">
+        <div class="panel-header">
+          <h1>Chats &amp; History <span class="muted small">(What the Bot Sees)</span></h1>
+        </div>
+        <div class="split-pane">
+          <div class="pane-left card">
+            <div class="toolbar">
+              <input id="chat-search" type="search" placeholder="Filter chats by JID or name...">
+            </div>
+            <div id="chat-list" class="list-scroll"></div>
+          </div>
+          <div class="pane-right card">
+            <div class="chat-header">
+              <div>
+                <div id="chat-title" class="strong">Select a chat</div>
+                <div id="chat-jid-sub" class="muted mono small"></div>
+              </div>
+              <div class="toolbar-inline">
+                <label class="toggle-label">
+                  <input id="toggle-llm-ctx" type="checkbox"> Raw LLM Context View
+                </label>
+                <button id="btn-chat-preview" class="btn small hidden">Preview Prompt</button>
+              </div>
+            </div>
+            <div id="chat-meta-badges" class="badges-row"></div>
+            <div id="chat-buttons-box" class="callout hidden"></div>
+            <div id="chat-messages" class="messages-scroll"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONTACTS -->
+      <section id="tab-contacts" class="tab-panel">
+        <div class="panel-header">
+          <h1>Contacts &amp; Groups</h1>
+          <div class="toolbar-inline">
+            <input id="contact-search" type="search" placeholder="Search name, JID, topic...">
+            <select id="contact-type">
+              <option value="">All types</option>
+              <option value="contact">Contacts</option>
+              <option value="group">Groups</option>
+            </select>
+          </div>
+        </div>
+        <div class="card">
+          <div id="contacts-count" class="muted small mb-sm"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Name</th>
+                  <th>JID</th>
+                  <th>Details</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="contacts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TASKS & BEHAVIORS -->
+      <section id="tab-tasks" class="tab-panel">
+        <div class="panel-header">
+          <h1>Tasks &amp; Behaviors</h1>
+          <div class="toolbar-inline">
+            <label class="toggle-label">
+              <input id="toggle-deleted-tasks" type="checkbox"> Include Deleted Archive
+            </label>
+          </div>
+        </div>
+        <div class="card mb-md">
+          <h2>Tasks</h2>
+          <div id="tasks-container" class="stack"></div>
+        </div>
+        <div class="two-col">
+          <div class="card">
+            <h2>Active Behaviors</h2>
+            <div id="behaviors-active" class="stack"></div>
+          </div>
+          <div class="card">
+            <h2>Behavior Templates</h2>
+            <div id="behaviors-templates" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SAFETY & POLICY -->
+      <section id="tab-safety" class="tab-panel">
+        <div class="panel-header">
+          <h1>Safety, Watcher &amp; Policy</h1>
+        </div>
+        <div class="two-col mb-md">
+          <div class="card">
+            <h2>Withheld Actions Queue</h2>
+            <p class="muted small">Reply <code>LET IT BE</code> or <code>LET IT BE &lt;id&gt;</code> in WhatsApp self-chat to release.</p>
+            <div id="safety-withheld" class="stack"></div>
+          </div>
+          <div class="card">
+            <h2>Deterministic Guard</h2>
+            <div id="safety-guard"></div>
+          </div>
+        </div>
+        <div class="card mb-md">
+          <h2>Action Allowlist &amp; Watcher Policy Matrix</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>Kind</th>
+                  <th>Command Mode</th>
+                  <th>Task Mode</th>
+                  <th>Behavior Mode</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody id="policy-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Watcher Rules &amp; Protocol</h2>
+          <div id="watcher-rules" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- PROMPT INSPECTOR -->
+      <section id="tab-prompts" class="tab-panel">
+        <div class="panel-header">
+          <h1>Prompt Inspector &amp; Memories</h1>
+        </div>
+        <div class="card mb-md">
+          <h2>Live Prompt Preview (Read-Only)</h2>
+          <div class="form-row">
+            <label>Mode
+              <select id="preview-mode">
+                <option value="command">command</option>
+                <option value="task">task</option>
+                <option value="behavior">behavior</option>
+                <option value="watcher">watcher</option>
+              </select>
+            </label>
+            <label>Chat JID (optional)
+              <input id="preview-chat" type="text" placeholder="e.g. 54911...@s.whatsapp.net">
+            </label>
+            <label>Task ID (task mode)
+              <input id="preview-task-id" type="number" min="0" placeholder="optional">
+            </label>
+            <label class="grow">Sample Message
+              <input id="preview-message" type="text" placeholder="Hello Blady...">
+            </label>
+            <button id="btn-render-prompt" class="btn primary">Render Prompt</button>
+          </div>
+          <div id="preview-stats" class="muted mono small mt-sm"></div>
+          <div class="two-col mt-sm">
+            <div>
+              <h3>System Prompt</h3>
+              <pre id="preview-system" class="code-block"></pre>
+            </div>
+            <div>
+              <h3>User Prompt</h3>
+              <pre id="preview-user" class="code-block"></pre>
+            </div>
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h2>Long-Term Memories (<code>memories.txt</code>)</h2>
+              <span id="memories-meta" class="muted mono small"></span>
+            </div>
+            <pre id="memories-content" class="code-block"></pre>
+          </div>
+          <div class="card">
+            <h2>Config &amp; Prompt Templates</h2>
+            <div id="prompt-files" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- MEDIA GALLERY -->
+      <section id="tab-media" class="tab-panel">
+        <div class="panel-header">
+          <h1>Media Gallery &amp; Transcripts</h1>
+          <div class="toolbar-inline">
+            <select id="media-type-filter">
+              <option value="">All types</option>
+              <option value="image">Images</option>
+              <option value="audio">Audio</option>
+              <option value="video">Video</option>
+              <option value="docs">Documents</option>
+            </select>
+            <input id="media-chat-filter" type="search" placeholder="Filter by Chat JID...">
+          </div>
+        </div>
+        <div id="media-grid" class="media-grid"></div>
+      </section>
+
+      <!-- LLM LOGS -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="panel-header">
+          <h1>LLM Prompt &amp; Response Logs</h1>
+          <div class="toolbar-inline">
+            <select id="logs-tag-filter">
+              <option value="">All tags</option>
+              <option value="mode-command">mode-command</option>
+              <option value="task">task</option>
+              <option value="behavior">behavior</option>
+              <option value="watcher">watcher</option>
+            </select>
+          </div>
+        </div>
+        <div class="split-pane">
+          <div class="pane-left card">
+            <div id="logs-list" class="list-scroll"></div>
+          </div>
+          <div class="pane-right card">
+            <div id="log-detail-header" class="muted mono small mb-sm">Select a log entry</div>
+            <div class="two-col">
+              <div>
+                <h3>Prompt</h3>
+                <pre id="log-prompt" class="code-block tall"></pre>
+              </div>
+              <div>
+                <h3>Response</h3>
+                <pre id="log-response" class="code-block tall"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONFIGURATION -->
+      <section id="tab-config" class="tab-panel">
+        <div class="panel-header">
+          <h1>Configuration <span class="muted small">(Secrets Redacted)</span></h1>
+        </div>
+        <div class="two-col">
+          <div class="card">
+            <h2>Batata Config</h2>
+            <div id="config-batata"></div>
+          </div>
+          <div class="card">
+            <h2>Runtime Environment</h2>
+            <div id="config-env"></div>
+          </div>
+        </div>
+        <div class="card mt-md">
+          <h2>Custom HTTP Actions</h2>
+          <div id="config-custom-actions" class="stack"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

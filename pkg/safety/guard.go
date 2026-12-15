@@ -93,6 +93,50 @@ func (g *DeterministicGuard) SetSecrets(secrets ...string) {
 	g.secrets = filtered
 }
 
+// GuardSnapshot is a read-only view of DeterministicGuard limits and current window usage.
+type GuardSnapshot struct {
+	PerChatLimit           int            `json:"per_chat_limit"`
+	PerChatWindowSeconds   int            `json:"per_chat_window_seconds"`
+	GlobalLimit            int            `json:"global_limit"`
+	GlobalWindowSeconds    int            `json:"global_window_seconds"`
+	MaxMessageLength       int            `json:"max_message_length"`
+	ConfiguredSecretsCount int            `json:"configured_secrets_count"`
+	GlobalUsedInWindow     int            `json:"global_used_in_window"`
+	PerChatUsedInWindow    map[string]int `json:"per_chat_used_in_window"`
+}
+
+// Snapshot prunes expired timestamps and returns a safe read-only view of guard state.
+func (g *DeterministicGuard) Snapshot() GuardSnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	now := g.nowFunc()
+	g.globalTimestamps = pruneOld(g.globalTimestamps, now.Add(-g.globalWindow))
+
+	perChat := make(map[string]int)
+	chatCutoff := now.Add(-g.perChatWindow)
+	for chatID, ts := range g.chatTimestamps {
+		pruned := pruneOld(ts, chatCutoff)
+		if len(pruned) == 0 {
+			delete(g.chatTimestamps, chatID)
+		} else {
+			g.chatTimestamps[chatID] = pruned
+			perChat[chatID] = len(pruned)
+		}
+	}
+
+	return GuardSnapshot{
+		PerChatLimit:           g.perChatLimit,
+		PerChatWindowSeconds:   int(g.perChatWindow.Seconds()),
+		GlobalLimit:            g.globalLimit,
+		GlobalWindowSeconds:    int(g.globalWindow.Seconds()),
+		MaxMessageLength:       g.maxMessageLength,
+		ConfiguredSecretsCount: len(g.secrets),
+		GlobalUsedInWindow:     len(g.globalTimestamps),
+		PerChatUsedInWindow:    perChat,
+	}
+}
+
 // CheckOutbound validates an outbound action against deterministic rules before the LLM watcher runs.
 func (g *DeterministicGuard) CheckOutbound(chatID, actionType, content string) (bool, string) {
 	g.mu.Lock()

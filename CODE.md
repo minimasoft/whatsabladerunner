@@ -18,7 +18,7 @@ The project is structured as a Go application with modular internal packages loc
 
 **Application Wiring & Lifecycle Orchestrator.**
 
-- **Purpose**: Replaces package-level globals with a dependency-injected `App` struct managing bounded concurrency (`sem`), panic recovery, graceful shutdown draining (`Shutdown`), WhatsApp event routing (`events.go`), media download/upload & access scoping (`media.go`), contact lookup (`contacts.go`), and task lifecycle/scheduling (`tasks.go`).
+- **Purpose**: Replaces package-level globals with a dependency-injected `App` struct managing bounded concurrency (`sem`), panic recovery, graceful shutdown draining (`Shutdown`), WhatsApp event routing (`events.go`), media download/upload & access scoping (`media.go`), contact lookup (`contacts.go`), task lifecycle/scheduling (`tasks.go`), and a live bounded activity event hub (`activity.go`).
 
 #### [`pkg/safety`](./pkg/safety)
 
@@ -105,6 +105,12 @@ The project is structured as a Go application with modular internal packages loc
 **WhatsApp Client Utilities.**
 
 - **Purpose**: Browser/OS signature pooling (`signatures.go`) and human-like stealth typing/delay sending (`stealth.go`).
+
+#### [`pkg/web`](./pkg/web)
+
+**Read-Only Web Inspector Service.**
+
+- **Purpose**: Localhost-bound (`127.0.0.1:8787` by default, configurable via `-web-addr`/`BLADY_WEB_ADDR`, optional `BLADY_WEB_TOKEN` auth) HTTP server with a read-only JSON + SSE API (`api.go`) and an embedded zero-dependency dashboard (`static/`) to inspect runtime status, sanitized config, action policy matrix, contacts, chat history, media/transcripts, tasks, behaviors, watcher rules, withheld actions, LLM logs, and live rendered prompt previews.
 
 ---
 

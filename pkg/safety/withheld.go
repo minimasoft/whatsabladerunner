@@ -75,6 +75,36 @@ func (s *WithheldStore) PopLatest() (*WithheldAction, bool) {
 	return nil, false
 }
 
+// WithheldSummary is a read-only JSON-serializable view of a withheld action (omitting Replay).
+type WithheldSummary struct {
+	ID           int       `json:"id"`
+	ActionType   string    `json:"action_type"`
+	Summary      string    `json:"summary"`
+	TargetChatID string    `json:"target_chat_id"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// List returns all pending withheld actions, newest first.
+func (s *WithheldStore) List() []WithheldSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	result := make([]WithheldSummary, 0, len(s.actions))
+	for i := len(s.order) - 1; i >= 0; i-- {
+		id := s.order[i]
+		if act, ok := s.actions[id]; ok {
+			result = append(result, WithheldSummary{
+				ID:           act.ID,
+				ActionType:   act.ActionType,
+				Summary:      act.Summary,
+				TargetChatID: act.TargetChatID,
+				CreatedAt:    act.CreatedAt,
+			})
+		}
+	}
+	return result
+}
+
 // PopByID removes and returns a specific withheld action by ID.
 func (s *WithheldStore) PopByID(id int) (*WithheldAction, bool) {
 	s.mu.Lock()

@@ -96,6 +96,7 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 	mediaRef := fmt.Sprintf("[Media: %s ID: %d]", mtype, mediaID)
 
 	cfg := a.Batata.GetConfig()
+	transcribed := false
 	if mtype == "audio" && cfg.TranscriptionServer != "" {
 		fmt.Println("Start transcription...")
 		if isSelfChat && a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
@@ -109,6 +110,7 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 			fmt.Printf("Transcription failed: %v\n", err)
 			mediaRef += "\n[Transcription Failed]"
 		} else {
+			transcribed = true
 			fmt.Printf("Transcription success: %s\n", transcript)
 			mediaRef += "\n\n[Transcript]:\n" + transcript
 			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.transcript.txt", mediaID)), []byte(transcript), 0600); err != nil {
@@ -116,6 +118,12 @@ func (a *App) processIncomingMedia(ctx context.Context, v *events.Message, isSel
 			}
 		}
 	}
+
+	a.Activity.Publish("media.stored", v.Info.Chat.String(), fmt.Sprintf("Stored %s #%d", mtype, mediaID), map[string]any{
+		"media_id":    mediaID,
+		"media_type":  mtype,
+		"transcribed": transcribed,
+	})
 
 	if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
 		selfJID := a.WhatsApp.Store.ID.ToNonAD()
@@ -270,5 +278,8 @@ func (a *App) SendMedia(chatJID string, mediaID int64) {
 		fmt.Printf("Failed to send media message to %s: %v\n", target, err)
 	} else {
 		fmt.Printf("Media %d sent to %s\n", mediaID, target)
+		a.Activity.Publish("media.sent", target.String(), fmt.Sprintf("Sent media #%d", mediaID), map[string]any{
+			"media_id": mediaID,
+		})
 	}
 }

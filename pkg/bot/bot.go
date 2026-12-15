@@ -301,20 +301,25 @@ func (b *Bot) getAvailableActionsJSON(mode string) string {
 	return string(data)
 }
 
-func (b *Bot) getAvailableBehaviors() string {
+// GetAvailableBehaviorsList returns the sorted list of available behavior template names.
+func (b *Bot) GetAvailableBehaviorsList() []string {
 	dir := filepath.Join(b.ConfigDir, "modes", "behavior")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		return []string{}
 	}
 
-	var templates []string
+	templates := make([]string, 0)
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".txt") && !strings.HasPrefix(entry.Name(), "__") {
 			templates = append(templates, strings.TrimSuffix(entry.Name(), ".txt"))
 		}
 	}
-	return strings.Join(templates, ", ")
+	return templates
+}
+
+func (b *Bot) getAvailableBehaviors() string {
+	return strings.Join(b.GetAvailableBehaviorsList(), ", ")
 }
 
 func (b *Bot) executeActionWithPolicy(ctx context.Context, mode string, rawAction RawAction, act actions.Action, actCtx actions.ActionContext) {
@@ -505,13 +510,146 @@ func (b *Bot) execute(ctx context.Context, req executionRequest) (*BotResponse, 
 	return botResp, nil
 }
 
-func (b *Bot) readMemories() (string, error) {
+// ReadMemories returns the current contents of memories.txt.
+func (b *Bot) ReadMemories() (string, error) {
 	memoriesPath := filepath.Join(b.ConfigDir, "memories.txt")
 	memoriesContent, err := os.ReadFile(memoriesPath)
 	if err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("failed to read memories: %w", err)
 	}
 	return string(memoriesContent), nil
+}
+
+func (b *Bot) readMemories() (string, error) {
+	return b.ReadMemories()
+}
+
+// PreviewPrompt renders the exact system and user prompts for a given mode without invoking the LLM.
+func (b *Bot) PreviewPrompt(mode string, task *tasks.Task, chatID string, activeBehaviors []behaviors.Behavior, sampleMessage string, contextMsgs []string) (string, string, error) {
+	sysPrompt, err := b.PromptManager.LoadSystemPrompt(b.promptLanguage())
+	if err != nil {
+		return "", "", fmt.Errorf("failed to load system prompt: %w", err)
+	}
+
+	switch mode {
+	case "watcher":
+		watcherData := prompt.WatcherData{
+			ProposedMessage: sampleMessage,
+			Context:         strings.Join(contextMsgs, "\n"),
+		}
+		userPrompt, err := b.PromptManager.LoadWatcherPrompt(watcherData)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to load watcher prompt: %w", err)
+		}
+		return sysPrompt, userPrompt, nil
+
+	case ModeTask:
+		memories, err := b.ReadMemories()
+		if err != nil {
+			return "", "", err
+		}
+		var currentTaskJSON []byte
+		if task != nil {
+			currentTaskJSON, err = json.MarshalIndent(task, "", "  ")
+			if err != nil {
+				currentTaskJSON = []byte("{}")
+			}
+		} else {
+			currentTaskJSON = []byte("{}")
+		}
+		modeData := prompt.ModeData{
+			Memories:         memories,
+			Tasks:            "[]",
+			Contacts:         "[]",
+			Context:          strings.Join(contextMsgs, "\n"),
+			Message:          sampleMessage,
+			CurrentTask:      string(currentTaskJSON),
+			AvailableActions: b.getAvailableActionsJSON(ModeTask),
+			ActiveBehaviors:  "[]",
+		}
+		userPrompt, err := b.PromptManager.LoadModePrompt(ModeTask, modeData)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to load task mode prompt: %w", err)
+		}
+		return sysPrompt, userPrompt, nil
+
+	case ModeBehavior:
+		memories, err := b.ReadMemories()
+		if err != nil {
+			return "", "", err
+		}
+		var behaviorsContent strings.Builder
+		for _, behavior := range activeBehaviors {
+			if err := safety.ValidateBehaviorName(behavior.Name); err != nil {
+				continue
+			}
+			path := filepath.Join(b.ConfigDir, "modes", "behavior", behavior.Name+".txt")
+			content, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			behaviorsContent.WriteString(fmt.Sprintf("\n--- Behavior: %s (Comments: %s) ---\n", behavior.Name, behavior.Comments))
+			behaviorsContent.WriteString(string(content))
+			behaviorsContent.WriteString("\n-------------------------------------\n")
+		}
+		behaviorData := prompt.BehaviorData{
+			ModeData: prompt.ModeData{
+				Memories:         memories,
+				Tasks:            "[]",
+				Contacts:         "[]",
+				Context:          strings.Join(contextMsgs, "\n"),
+				Message:          sampleMessage,
+				AvailableActions: b.getAvailableActionsJSON(ModeBehavior),
+				ActiveBehaviors:  "[]",
+			},
+			EnabledBehaviors: behaviorsContent.String(),
+		}
+		userPrompt, err := b.PromptManager.LoadBehaviorPrompt(behaviorData)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to load behavior prompt: %w", err)
+		}
+		return sysPrompt, userPrompt, nil
+
+	case ModeCommand, "":
+		memories, err := b.ReadMemories()
+		if err != nil {
+			return "", "", err
+		}
+		activeTasks, err := b.TaskManager.LoadActiveTasks()
+		if err != nil {
+			activeTasks = []tasks.Task{}
+		}
+		tasksJSON, err := json.Marshal(activeTasks)
+		if err != nil {
+			tasksJSON = []byte("[]")
+		}
+		activeBehaviorsJSON := "[]"
+		if b.BehaviorManager != nil {
+			if allBehaviors, err := b.BehaviorManager.GetAllActiveBehaviors(); err == nil {
+				if data, err := json.Marshal(allBehaviors); err == nil {
+					activeBehaviorsJSON = string(data)
+				}
+			}
+		}
+		modeData := prompt.ModeData{
+			Memories:         memories,
+			Tasks:            string(tasksJSON),
+			Contacts:         b.getContactsJSON(),
+			Context:          strings.Join(contextMsgs, "\n"),
+			Message:          sampleMessage,
+			AvailableActions: b.getAvailableActionsJSON(ModeCommand),
+			Behaviors:        b.getAvailableBehaviors(),
+			ActiveBehaviors:  activeBehaviorsJSON,
+		}
+		userPrompt, err := b.PromptManager.LoadModePrompt(ModeCommand, modeData)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to load command mode prompt: %w", err)
+		}
+		return sysPrompt, userPrompt, nil
+
+	default:
+		return "", "", fmt.Errorf("unsupported preview mode %q", mode)
+	}
 }
 
 // Process processes a message in the given mode (typically ModeCommand).

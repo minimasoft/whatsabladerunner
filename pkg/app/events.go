@@ -73,6 +73,11 @@ func (a *App) handleMessage(ctx context.Context, v *events.Message) {
 			fmt.Printf("Failed to save message to history: %v\n", err)
 		}
 	}
+	a.Activity.Publish("message.in", v.Info.Chat.String(), truncatePreview(msgText, 120), map[string]any{
+		"sender":       v.Info.Sender.String(),
+		"is_from_me":   v.Info.IsFromMe,
+		"is_self_chat": isSelfChat,
+	})
 
 	if isSelfChat {
 		a.handleSelfChat(ctx, v, msgText)
@@ -153,6 +158,10 @@ func (a *App) handleSelfChat(ctx context.Context, v *events.Message, msgText str
 		}
 		if found && withheld != nil && withheld.Replay != nil {
 			fmt.Printf("[LET IT BE] Overriding watcher block #%d (%s)\n", withheld.ID, withheld.ActionType)
+			a.Activity.Publish("watcher.released", withheld.TargetChatID, fmt.Sprintf("Released action #%d (%s)", withheld.ID, withheld.ActionType), map[string]any{
+				"withheld_id": withheld.ID,
+				"action_type": withheld.ActionType,
+			})
 			if err := withheld.Replay(); err != nil {
 				fmt.Printf("[LET IT BE] Replay failed: %v\n", err)
 			}
@@ -379,4 +388,8 @@ func (a *App) handleHistorySync(v *events.HistorySync) {
 		}
 	}
 	fmt.Println("History Sync processing complete.")
+	a.Activity.Publish("history.sync", "", fmt.Sprintf("History sync (%s): %d conversations", id, len(v.Data.GetConversations())), map[string]any{
+		"sync_type":     id.String(),
+		"conversations": len(v.Data.GetConversations()),
+	})
 }

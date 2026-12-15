@@ -100,6 +100,18 @@ func (r *Registry) GetSchemasByPredicate(allow func(name string, act Action) boo
 	return schemas
 }
 
+// List returns all registered actions sorted by schema name.
+func (r *Registry) List() []Action {
+	list := make([]Action, 0, len(r.actions))
+	for _, a := range r.actions {
+		list = append(list, a)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].GetSchema().Name < list[j].GetSchema().Name
+	})
+	return list
+}
+
 // Validate checks if an action exists
 func (r *Registry) Validate(name string) error {
 	if _, ok := r.actions[name]; !ok {

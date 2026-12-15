@@ -32,6 +32,36 @@ const (
 	StateSetupTranscriptionPrompt State = 10
 )
 
+// String returns a human-readable name for the Batata state.
+func (s State) String() string {
+	switch s {
+	case StateIdle:
+		return "idle"
+	case StateSetupLanguage:
+		return "setup_language"
+	case StateSetupIntro:
+		return "setup_intro"
+	case StateSetupLLMChoice:
+		return "setup_llm_choice"
+	case StateSetupOllama:
+		return "setup_ollama"
+	case StateSetupCerebras:
+		return "setup_cerebras"
+	case StateMainMenu:
+		return "main_menu"
+	case StateConfigMisc:
+		return "config_misc"
+	case StateSetBrain:
+		return "set_brain"
+	case StateSetupTranscription:
+		return "setup_transcription"
+	case StateSetupTranscriptionPrompt:
+		return "setup_transcription_prompt"
+	default:
+		return "unknown"
+	}
+}
+
 // Sub-states or contextual variables might be needed
 // For simplicity, we'll store "NextStep" string or similar if deeply nested,
 // but for this flow, flat states + a few variables work.

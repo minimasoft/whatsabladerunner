@@ -30,6 +30,21 @@ func SetLoggingEnabled(enabled bool) {
 	logEnabled = enabled
 }
 
+// IsLoggingEnabled returns whether LLM prompt/response file logging is enabled.
+func IsLoggingEnabled() bool {
+	logMu.RLock()
+	defer logMu.RUnlock()
+	return logEnabled
+}
+
+// ScrubSecrets redacts currently configured sensitive strings from s.
+func ScrubSecrets(s string) string {
+	logMu.RLock()
+	secrets := append([]string(nil), logRedactedSecrets...)
+	logMu.RUnlock()
+	return scrubSecrets(s, secrets)
+}
+
 // SetRedactedSecrets registers sensitive strings to scrub from LLM logs.
 func SetRedactedSecrets(secrets ...string) {
 	logMu.Lock()

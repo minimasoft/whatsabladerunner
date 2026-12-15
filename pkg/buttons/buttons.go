@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,92 @@ func (m *Manager) Get(chatJID string) *ButtonsContext {
 		return nil
 	}
 	return m.lastMessages[chatJID]
+}
+
+// ButtonOption represents a single interactive button or list row option.
+type ButtonOption struct {
+	DisplayText string `json:"display_text"`
+	ID          string `json:"id"`
+}
+
+// ButtonContextSummary is a read-only summary of stored interactive options for a chat.
+type ButtonContextSummary struct {
+	ChatJID    string         `json:"chat_jid"`
+	MessageID  string         `json:"message_id"`
+	SenderJID  string         `json:"sender_jid"`
+	Kind       string         `json:"kind"`
+	PromptText string         `json:"prompt_text"`
+	Options    []ButtonOption `json:"options"`
+}
+
+func summarizeButtonsContext(chatJID string, ctx *ButtonsContext) ButtonContextSummary {
+	summary := ButtonContextSummary{
+		ChatJID:   chatJID,
+		MessageID: ctx.MessageID,
+		SenderJID: ctx.SenderJID.String(),
+		Options:   []ButtonOption{},
+	}
+	if ctx.Message == nil {
+		return summary
+	}
+	if ctx.Message.ButtonsMessage != nil {
+		bm := ctx.Message.ButtonsMessage
+		summary.Kind = "buttons"
+		summary.PromptText = bm.GetContentText()
+		for _, btn := range bm.Buttons {
+			summary.Options = append(summary.Options, ButtonOption{
+				DisplayText: btn.GetButtonText().GetDisplayText(),
+				ID:          btn.GetButtonID(),
+			})
+		}
+	} else if ctx.Message.ListMessage != nil {
+		lm := ctx.Message.ListMessage
+		summary.Kind = "list"
+		summary.PromptText = lm.GetDescription()
+		for _, section := range lm.Sections {
+			for _, row := range section.Rows {
+				summary.Options = append(summary.Options, ButtonOption{
+					DisplayText: row.GetTitle(),
+					ID:          row.GetRowID(),
+				})
+			}
+		}
+	}
+	return summary
+}
+
+// Snapshot returns summaries of all stored interactive button/list contexts, sorted by ChatJID.
+func (m *Manager) Snapshot() []ButtonContextSummary {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]ButtonContextSummary, 0, len(m.lastMessages))
+	for chatJID, ctx := range m.lastMessages {
+		if ctx == nil {
+			continue
+		}
+		out = append(out, summarizeButtonsContext(chatJID, ctx))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ChatJID < out[j].ChatJID
+	})
+	return out
+}
+
+// SummaryForChat returns the stored button context summary for a specific chat, or nil.
+func (m *Manager) SummaryForChat(chatJID string) *ButtonContextSummary {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.lastMessages == nil {
+		return nil
+	}
+	ctx, ok := m.lastMessages[chatJID]
+	if !ok || ctx == nil {
+		return nil
+	}
+	summary := summarizeButtonsContext(chatJID, ctx)
+	return &summary
 }
 
 func (m *Manager) Resolve(chatJID string, text string) (resolvedDisplayText, resolvedButtonID string, found bool) {

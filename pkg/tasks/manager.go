@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,6 +181,63 @@ func (tm *TaskManager) LoadActiveTasks() ([]Task, error) {
 	}
 
 	return tasks, nil
+}
+
+// LoadAllTasks loads all tasks from TasksDir (regardless of status), sorted by ID descending.
+// If includeDeleted is true, it also loads tasks from DeletedDir sorted by ID descending.
+func (tm *TaskManager) LoadAllTasks(includeDeleted bool) ([]Task, []Task, error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+
+	readDirTasks := func(dir string) ([]Task, error) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return []Task{}, nil
+			}
+			return nil, fmt.Errorf("failed to read tasks directory %s: %w", dir, err)
+		}
+
+		tasksList := make([]Task, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".json") || name == "0_sample.json" {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			var task Task
+			if err := json.Unmarshal(data, &task); err != nil {
+				continue
+			}
+			tasksList = append(tasksList, task)
+		}
+
+		sort.Slice(tasksList, func(i, j int) bool {
+			return tasksList[i].ID > tasksList[j].ID
+		})
+		return tasksList, nil
+	}
+
+	allTasks, err := readDirTasks(tm.TasksDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var deletedTasks []Task
+	if includeDeleted {
+		deletedTasks, err = readDirTasks(tm.DeletedDir)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return allTasks, deletedTasks, nil
 }
 
 // LoadTask loads a single task by ID.

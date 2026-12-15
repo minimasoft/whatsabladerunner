@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 )
 
 type ContactEntry struct {
@@ -16,26 +19,35 @@ type ContactEntry struct {
 	Name         string `json:"name,omitempty"`
 }
 
-func (a *App) GetAllContactsJSON() string {
+// GetContactsCtx returns all locally known contacts and (when connected) joined groups.
+func (a *App) GetContactsCtx(ctx context.Context) []ContactEntry {
 	if a.WhatsApp == nil {
-		return "[]"
+		return []ContactEntry{}
 	}
-	var contacts []ContactEntry
+	if ctx == nil {
+		ctx = a.rootCtx
+	}
 
-	groups, err := a.WhatsApp.GetJoinedGroups(a.rootCtx)
-	if err == nil {
-		for _, g := range groups {
-			contacts = append(contacts, ContactEntry{
-				Name:   g.Name,
-				Number: g.JID.String(),
-				Type:   "group",
-				Topic:  g.Topic,
-			})
+	contacts := make([]ContactEntry, 0)
+
+	if a.WhatsApp.IsConnected() {
+		groupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		groups, err := a.WhatsApp.GetJoinedGroups(groupCtx)
+		cancel()
+		if err == nil {
+			for _, g := range groups {
+				contacts = append(contacts, ContactEntry{
+					Name:   g.Name,
+					Number: g.JID.String(),
+					Type:   "group",
+					Topic:  g.Topic,
+				})
+			}
 		}
 	}
 
 	if a.WhatsApp.Store != nil && a.WhatsApp.Store.Contacts != nil {
-		allContacts, err := a.WhatsApp.Store.Contacts.GetAllContacts(a.rootCtx)
+		allContacts, err := a.WhatsApp.Store.Contacts.GetAllContacts(ctx)
 		if err == nil {
 			for jid, info := range allContacts {
 				contacts = append(contacts, ContactEntry{
@@ -49,7 +61,36 @@ func (a *App) GetAllContactsJSON() string {
 		}
 	}
 
-	jsonData, _ := json.Marshal(contacts)
+	sort.Slice(contacts, func(i, j int) bool {
+		if contacts[i].Type != contacts[j].Type {
+			return contacts[i].Type == "group"
+		}
+		ni := contactSortKey(contacts[i])
+		nj := contactSortKey(contacts[j])
+		if ni != nj {
+			return ni < nj
+		}
+		return contacts[i].Number < contacts[j].Number
+	})
+
+	return contacts
+}
+
+func contactSortKey(c ContactEntry) string {
+	for _, s := range []string{c.Name, c.FullName, c.PushName, c.BusinessName, c.Number} {
+		if s != "" {
+			return strings.ToLower(s)
+		}
+	}
+	return ""
+}
+
+func (a *App) GetAllContactsJSON() string {
+	contacts := a.GetContactsCtx(a.rootCtx)
+	jsonData, err := json.Marshal(contacts)
+	if err != nil {
+		return "[]"
+	}
 	return string(jsonData)
 }
 

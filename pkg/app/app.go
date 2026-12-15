@@ -42,6 +42,14 @@ type App struct {
 	Buttons     *buttons.Manager
 	Withheld    *safety.WithheldStore
 	Guard       *safety.DeterministicGuard
+	ConfigDir   string
+	StartedAt   time.Time
+	Activity    *ActivityHub
+
+	stateMu           sync.RWMutex
+	browserSig        string
+	activeLLMProvider string
+	activeLLMModel    string
 
 	rootCtx context.Context
 	cancel  context.CancelFunc
@@ -67,6 +75,9 @@ func New(waClient *whatsmeow.Client, historyStore *history.HistoryStore, configD
 		Buttons:     buttons.NewManager(),
 		Withheld:    safety.NewWithheldStore(),
 		Guard:       safety.NewDeterministicGuard(safety.GuardConfig{}),
+		ConfigDir:   configDir,
+		StartedAt:   time.Now(),
+		Activity:    NewActivityHub(200),
 		rootCtx:     ctx,
 		cancel:      cancel,
 		sem:         make(chan struct{}, maxConcurrentJobs),
@@ -97,6 +108,10 @@ func New(waClient *whatsmeow.Client, historyStore *history.HistoryStore, configD
 	b.OnWatcherBlock = func(actionType string, summary string, targetChatID string, replay func() error) {
 		id := a.Withheld.Add(actionType, summary, targetChatID, replay)
 		fmt.Printf("[Watcher] Stored withheld action #%d (%s) for LET IT BE override\n", id, actionType)
+		a.Activity.Publish("watcher.blocked", targetChatID, fmt.Sprintf("Blocked %s (#%d): %s", actionType, id, truncatePreview(summary, 120)), map[string]any{
+			"withheld_id": id,
+			"action_type": actionType,
+		})
 	}
 	b.StartTaskCallback = a.StartTask
 	b.ResumeTaskCallback = a.ResumeTask
@@ -109,6 +124,32 @@ func New(waClient *whatsmeow.Client, historyStore *history.HistoryStore, configD
 // Done returns a channel closed when shutdown is requested.
 func (a *App) Done() <-chan struct{} {
 	return a.rootCtx.Done()
+}
+
+// SetBrowserSignature records the active WhatsApp browser signature string for inspection.
+func (a *App) SetBrowserSignature(sig string) {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	a.browserSig = sig
+}
+
+// BrowserSignature returns the active WhatsApp browser signature string.
+func (a *App) BrowserSignature() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.browserSig
+}
+
+// ActiveLLM returns the currently initialized LLM provider and model names.
+func (a *App) ActiveLLM() (string, string) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.activeLLMProvider, a.activeLLMModel
+}
+
+// WorkerStats returns the current active worker count and max worker pool capacity.
+func (a *App) WorkerStats() (int, int) {
+	return len(a.sem), cap(a.sem)
 }
 
 // RequestShutdown triggers a graceful shutdown (used by Batata kill command).
@@ -243,6 +284,16 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 	if a.Bot != nil {
 		a.Bot.SetClient(newClient)
 	}
+
+	a.stateMu.Lock()
+	a.activeLLMProvider = providerName
+	a.activeLLMModel = modelName
+	a.stateMu.Unlock()
+
+	a.Activity.Publish("llm.reinit", "", fmt.Sprintf("LLM initialized: %s (%s)", providerName, modelName), map[string]any{
+		"provider": providerName,
+		"model":    modelName,
+	})
 
 	if !notifyJID.IsEmpty() && cfg.BrainProvider != "none" {
 		msgTemplate := batata.GetString(cfg.Language, func(s batata.Strings) string { return s.BladyRunning })

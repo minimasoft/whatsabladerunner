@@ -7,6 +7,12 @@ services:
     tty: true # Required for interactive terminal/QR code
     volumes:
       - ./data:/data
+    # Optional: expose the read-only web inspector on localhost
+    # ports:
+    #   - "127.0.0.1:8787:8787"
+    # environment:
+    #   - BLADY_WEB_ADDR=0.0.0.0:8787
+    #   - BLADY_WEB_TOKEN=change-me-to-a-strong-secret
     logging:
       driver: "json-file"
       options:
