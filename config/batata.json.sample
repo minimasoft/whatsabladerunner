@@ -1,10 +1,11 @@
 {
-  "language": 1,
-  "ollama_host": "http://localhost",
-  "ollama_port": "11434",
-  "ollama_model": "qwen3:8b",
+  "language": 2,
+  "openai_base_url": "http://127.0.0.1:8080/v1",
+  "openai_api_key": "",
+  "openai_model": "Qwen4-35B-A3B",
+  "openai_reasoning_effort": "medium",
   "cerebras_key": "YOUR_CEREBRAS_KEY_HERE",
-  "cerebras_model": "llama3.1-70b",
-  "brain_provider": "none",
-  "timeout_seconds": 60
+  "cerebras_model": "gpt-oss-120b",
+  "brain_provider": "openai",
+  "timeout_seconds": 180
 }

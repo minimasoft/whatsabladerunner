@@ -14,27 +14,32 @@ import (
 	"whatsabladerunner/pkg/batata"
 	"whatsabladerunner/pkg/cerebras"
 	"whatsabladerunner/pkg/llm"
-	"whatsabladerunner/pkg/ollama"
+	"whatsabladerunner/pkg/openai"
 	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/tasks"
 )
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		BrainProvider          *string `json:"brain_provider"`
-		Language               *int    `json:"language"`
-		OllamaHost             *string `json:"ollama_host"`
-		OllamaPort             *string `json:"ollama_port"`
-		OllamaModel            *string `json:"ollama_model"`
-		CerebrasModel          *string `json:"cerebras_model"`
-		CerebrasKey            *string `json:"cerebras_key"`
-		ClearCerebrasKey       bool    `json:"clear_cerebras_key"`
-		TimeoutSeconds         *int    `json:"timeout_seconds"`
-		TranscriptionServer    *string `json:"transcription_server"`
-		TranscriptionModel     *string `json:"transcription_model"`
-		TranscriptionServerKey *string `json:"transcription_server_key"`
-		ClearTranscriptionKey  bool    `json:"clear_transcription_key"`
-		BladyLogLLM            *bool   `json:"blady_log_llm"`
+		BrainProvider           *string  `json:"brain_provider"`
+		Language                *int     `json:"language"`
+		OpenAIBaseURL           *string  `json:"openai_base_url"`
+		OpenAIModel             *string  `json:"openai_model"`
+		OpenAIAPIKey            *string  `json:"openai_api_key"`
+		ClearOpenAIAPIKey       bool     `json:"clear_openai_api_key"`
+		OpenAITemperature       *float64 `json:"openai_temperature"`
+		ClearOpenAITemperature  bool     `json:"clear_openai_temperature"`
+		OpenAIMaxTokens         *int     `json:"openai_max_tokens"`
+		OpenAIReasoningEffort   *string  `json:"openai_reasoning_effort"`
+		CerebrasModel           *string  `json:"cerebras_model"`
+		CerebrasKey             *string  `json:"cerebras_key"`
+		ClearCerebrasKey        bool     `json:"clear_cerebras_key"`
+		TimeoutSeconds          *int     `json:"timeout_seconds"`
+		TranscriptionServer     *string  `json:"transcription_server"`
+		TranscriptionModel      *string  `json:"transcription_model"`
+		TranscriptionServerKey  *string  `json:"transcription_server_key"`
+		ClearTranscriptionKey   bool     `json:"clear_transcription_key"`
+		BladyLogLLM             *bool    `json:"blady_log_llm"`
 	}
 
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
@@ -45,8 +50,11 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	_, err := s.app.Batata.UpdateConfig(func(cfg *batata.Config) error {
 		if req.BrainProvider != nil {
 			p := strings.ToLower(strings.TrimSpace(*req.BrainProvider))
-			if p != "ollama" && p != "cerebras" && p != "none" {
-				return fmt.Errorf("invalid brain_provider %q (must be ollama, cerebras, or none)", p)
+			if p == "ollama" {
+				p = "openai"
+			}
+			if p != "openai" && p != "cerebras" && p != "none" {
+				return fmt.Errorf("invalid brain_provider %q (must be openai, cerebras, or none)", p)
 			}
 			cfg.BrainProvider = p
 		}
@@ -56,14 +64,44 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			}
 			cfg.Language = batata.Language(*req.Language)
 		}
-		if req.OllamaHost != nil {
-			cfg.OllamaHost = strings.TrimSpace(*req.OllamaHost)
+		if req.OpenAIBaseURL != nil {
+			v := strings.TrimSpace(*req.OpenAIBaseURL)
+			if v != "" {
+				v = openai.NormalizeBaseURL(v)
+			}
+			cfg.OpenAIBaseURL = v
 		}
-		if req.OllamaPort != nil {
-			cfg.OllamaPort = strings.TrimSpace(*req.OllamaPort)
+		if req.OpenAIModel != nil {
+			cfg.OpenAIModel = strings.TrimSpace(*req.OpenAIModel)
 		}
-		if req.OllamaModel != nil {
-			cfg.OllamaModel = strings.TrimSpace(*req.OllamaModel)
+		if req.ClearOpenAIAPIKey {
+			cfg.OpenAIAPIKey = ""
+		} else if req.OpenAIAPIKey != nil && strings.TrimSpace(*req.OpenAIAPIKey) != "" {
+			cfg.OpenAIAPIKey = strings.TrimSpace(*req.OpenAIAPIKey)
+		}
+		if req.ClearOpenAITemperature {
+			cfg.OpenAITemperature = nil
+		} else if req.OpenAITemperature != nil {
+			if *req.OpenAITemperature < 0 || *req.OpenAITemperature > 2 {
+				return fmt.Errorf("openai_temperature must be between 0 and 2")
+			}
+			t := *req.OpenAITemperature
+			cfg.OpenAITemperature = &t
+		}
+		if req.OpenAIMaxTokens != nil {
+			if *req.OpenAIMaxTokens < 0 {
+				return fmt.Errorf("openai_max_tokens must be >= 0")
+			}
+			cfg.OpenAIMaxTokens = *req.OpenAIMaxTokens
+		}
+		if req.OpenAIReasoningEffort != nil {
+			effort := strings.ToLower(strings.TrimSpace(*req.OpenAIReasoningEffort))
+			switch effort {
+			case "", "none", "minimal", "low", "medium", "high", "xhigh":
+				cfg.OpenAIReasoningEffort = effort
+			default:
+				return fmt.Errorf("invalid openai_reasoning_effort %q", effort)
+			}
 		}
 		if req.CerebrasModel != nil {
 			cfg.CerebrasModel = strings.TrimSpace(*req.CerebrasModel)
@@ -109,9 +147,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		BrainProvider string `json:"brain_provider"`
-		OllamaHost    string `json:"ollama_host"`
-		OllamaPort    string `json:"ollama_port"`
-		OllamaModel   string `json:"ollama_model"`
+		OpenAIBaseURL string `json:"openai_base_url"`
+		OpenAIAPIKey  string `json:"openai_api_key"`
+		OpenAIModel   string `json:"openai_model"`
 		CerebrasKey   string `json:"cerebras_key"`
 		CerebrasModel string `json:"cerebras_model"`
 	}
@@ -123,7 +161,9 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 	saved := s.app.Batata.GetConfig()
 	provider := strings.ToLower(strings.TrimSpace(req.BrainProvider))
 	if provider == "" {
-		provider = saved.BrainProvider
+		provider = saved.NormalizedBrainProvider()
+	} else if provider == "ollama" {
+		provider = "openai"
 	}
 
 	switch provider {
@@ -180,35 +220,31 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
-	case "ollama":
-		host := strings.TrimSpace(req.OllamaHost)
-		if host == "" {
-			host = saved.OllamaHost
+	case "openai":
+		savedURL, savedKey, savedModel := saved.EffectiveOpenAI()
+		baseURL := strings.TrimSpace(req.OpenAIBaseURL)
+		if baseURL == "" {
+			baseURL = savedURL
 		}
-		if host == "" {
-			host = "http://localhost"
+		apiKey := strings.TrimSpace(req.OpenAIAPIKey)
+		if apiKey == "" {
+			apiKey = savedKey
 		}
-		if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
-			host = "http://" + host
-		}
-		port := strings.TrimSpace(req.OllamaPort)
-		if port == "" {
-			port = saved.OllamaPort
-		}
-		fullURL := strings.TrimRight(host, "/")
-		if port != "" {
-			fullURL = fmt.Sprintf("%s:%s", fullURL, port)
-		}
-		model := strings.TrimSpace(req.OllamaModel)
+		model := strings.TrimSpace(req.OpenAIModel)
 		if model == "" {
-			model = saved.OllamaModel
+			model = savedModel
 		}
-		client := ollama.NewClient(fullURL, model)
+		client := openai.NewClient(openai.ClientConfig{
+			BaseURL:      baseURL,
+			APIKey:       apiKey,
+			Model:        model,
+			ProviderName: "openai",
+		})
 		models, err := client.ListModels(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":        false,
-				"provider":  "ollama",
+				"provider":  "openai",
 				"auth_dead": llm.IsAuthError(err),
 				"models":    []string{},
 				"error":     llm.ScrubSecrets(err.Error()),
@@ -217,7 +253,7 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
-			"provider":  "ollama",
+			"provider":  "openai",
 			"auth_dead": false,
 			"models":    models,
 		})

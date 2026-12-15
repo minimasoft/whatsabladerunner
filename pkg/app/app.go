@@ -21,7 +21,7 @@ import (
 	"whatsabladerunner/pkg/history"
 	"whatsabladerunner/pkg/llm"
 	"whatsabladerunner/pkg/locks"
-	"whatsabladerunner/pkg/ollama"
+	"whatsabladerunner/pkg/openai"
 	"whatsabladerunner/pkg/safety"
 	"whatsabladerunner/pkg/whatsapp"
 )
@@ -222,9 +222,9 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 	cfg := a.Batata.GetConfig()
 	fmt.Printf("Re-initializing LLM. Provider: %s\n", cfg.BrainProvider)
 
-	llm.SetRedactedSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+	llm.SetRedactedSecrets(cfg.CerebrasKey, cfg.OpenAIAPIKey, cfg.TranscriptionServerKey)
 	if a.Guard != nil {
-		a.Guard.SetSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+		a.Guard.SetSecrets(cfg.CerebrasKey, cfg.OpenAIAPIKey, cfg.TranscriptionServerKey)
 	}
 
 	var providerName, modelName string
@@ -249,7 +249,7 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 
 	var authProbe func(ctx context.Context) error
 
-	switch cfg.BrainProvider {
+	switch cfg.NormalizedBrainProvider() {
 	case "cerebras":
 		key := cfg.CerebrasKey
 		if key == "" {
@@ -271,29 +271,25 @@ func (a *App) ReinitLLM(notifyJID types.JID) {
 			newClient = client
 			authProbe = client.CheckAuth
 		}
-	case "ollama":
-		host := cfg.OllamaHost
-		if host == "" {
-			host = "http://localhost"
+	case "openai":
+		baseURL, apiKey, model := cfg.EffectiveOpenAI()
+		timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+		if timeout <= 0 {
+			timeout = 180 * time.Second
 		}
-		port := cfg.OllamaPort
-		if port == "" {
-			port = "11434"
-		}
-		model := cfg.OllamaModel
-		if model == "" {
-			model = "qwen3:8b"
-		}
-		providerName = "Ollama"
+		providerName = "OpenAI-v1"
 		modelName = model
 
-		url := host
-		if !strings.HasPrefix(url, "http") {
-			url = "http://" + url
-		}
-		fullURL := fmt.Sprintf("%s:%s", url, port)
-
-		client := ollama.NewClient(fullURL, model)
+		client := openai.NewClient(openai.ClientConfig{
+			BaseURL:         baseURL,
+			APIKey:          apiKey,
+			Model:           model,
+			Temperature:     cfg.OpenAITemperature,
+			MaxTokens:       cfg.OpenAIMaxTokens,
+			ReasoningEffort: cfg.OpenAIReasoningEffort,
+			Timeout:         timeout,
+			ProviderName:    "openai",
+		})
 		client.ErrorHandler = errorHandler
 		newClient = client
 		authProbe = client.CheckHealth

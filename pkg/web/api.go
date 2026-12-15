@@ -205,13 +205,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	openAIBaseURL, openAIKey, openAIModel := cfg.EffectiveOpenAI()
+
 	sanitizedCfg := map[string]any{
 		"language":                     int(cfg.Language),
 		"language_name":                cfg.Language.PromptName(),
-		"brain_provider":               cfg.BrainProvider,
-		"ollama_host":                  cfg.OllamaHost,
-		"ollama_port":                  cfg.OllamaPort,
-		"ollama_model":                 cfg.OllamaModel,
+		"brain_provider":               cfg.NormalizedBrainProvider(),
+		"openai_base_url":              openAIBaseURL,
+		"openai_model":                 openAIModel,
+		"openai_api_key_configured":    openAIKey != "",
+		"openai_temperature":           cfg.OpenAITemperature,
+		"openai_max_tokens":            cfg.OpenAIMaxTokens,
+		"openai_reasoning_effort":      cfg.OpenAIReasoningEffort,
 		"cerebras_model":               cfg.CerebrasModel,
 		"cerebras_key_configured":      cerebrasConfigured,
 		"cerebras_key_source":          cerebrasKeySource,
@@ -273,6 +278,27 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"web_token_configured": s.cfg.Token != "",
 		},
 		"supported_languages": supportedLangs,
+		"openai_presets": []map[string]any{
+			{
+				"id":               "gufo",
+				"label":            "Gufo (gufo-org)",
+				"base_url":         "http://127.0.0.1:8080/v1",
+				"model":            "Qwen4-35B-A3B",
+				"reasoning_effort": "medium",
+			},
+			{
+				"id":               "llama",
+				"label":            "llama.cpp (llama-server)",
+				"base_url":         "http://127.0.0.1:8080/v1",
+				"reasoning_effort": "",
+			},
+			{
+				"id":               "ollama",
+				"label":            "Ollama (v1 API)",
+				"base_url":         "http://127.0.0.1:11434/v1",
+				"reasoning_effort": "",
+			},
+		},
 		"cerebras_preset_models": []string{
 			"qwen-3-235b-a22b-instruct-2507",
 			"zai-glm-4.6",

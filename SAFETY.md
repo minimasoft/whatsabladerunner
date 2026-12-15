@@ -17,7 +17,7 @@ If you configure a **remote LLM provider** (like Cerebras, OpenAI, or any cloud 
 
 ### 2. The Slow Sanctuary (Local LLMs)
 
-Using **local LLMs** (via Ollama):
+Using **local LLMs** (via OpenAI-compatible `/v1` engines such as Gufo `gufo-org/gufo`, `llama.cpp`/`llama-server`, or Ollama):
 
 - **No data leaves your machine.** It stays in your silicon, safe from the leaky clouds.
 - It is significantly **slower** unless you have a beastly GPU.

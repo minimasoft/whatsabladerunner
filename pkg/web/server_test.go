@@ -431,21 +431,21 @@ func TestInspectorConfigManagementAndCSRF(t *testing.T) {
 		t.Fatalf("expected cerebras key cleared, code=%d key=%q", rec.Code, application.Batata.GetConfig().CerebrasKey)
 	}
 
-	// 5. POST /api/config/test-llm against mock Ollama server
-	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/tags" {
-			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"},{"name":"llama3.2:latest"}]}`))
+	// 5. POST /api/config/test-llm against mock Gufo / OpenAI v1 server
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"flash-next"},{"id":"qwen3:8b"}]}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer mockOllama.Close()
+	defer mockOpenAI.Close()
 
-	req = httptest.NewRequest(http.MethodPost, "/api/config/test-llm", bytes.NewBufferString(`{"brain_provider":"ollama","ollama_host":"`+mockOllama.URL+`","ollama_port":""}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/config/test-llm", bytes.NewBufferString(`{"brain_provider":"openai","openai_base_url":"`+mockOpenAI.URL+`"}`))
 	req.Header.Set("X-Blady-UI", "1")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "qwen3:8b") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "flash-next") {
 		t.Fatalf("POST /api/config/test-llm failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 

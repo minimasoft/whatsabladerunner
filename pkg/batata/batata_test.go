@@ -51,3 +51,19 @@ func TestKernel_SavePermissionsAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestKernel_LegacyOllamaMigration(t *testing.T) {
+	dir := t.TempDir()
+	k := NewKernel(dir)
+	legacy := `{"language":2,"ollama_host":"http://localhost","ollama_port":"11434","ollama_model":"qwen3:8b","brain_provider":"ollama"}`
+	if err := os.WriteFile(k.ConfigPath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg := k.GetConfig()
+	if cfg.BrainProvider != "openai" || cfg.OpenAIBaseURL != "http://localhost:11434/v1" || cfg.OpenAIModel != "qwen3:8b" {
+		t.Fatalf("unexpected migrated config: %+v", cfg)
+	}
+}

@@ -67,17 +67,69 @@ func (s State) String() string {
 // but for this flow, flat states + a few variables work.
 
 type Config struct {
-	Language               Language `json:"language"`
-	OllamaHost             string   `json:"ollama_host"`
-	OllamaPort             string   `json:"ollama_port"`
-	OllamaModel            string   `json:"ollama_model"`
-	CerebrasKey            string   `json:"cerebras_key"`
-	CerebrasModel          string   `json:"cerebras_model"`
-	BrainProvider          string   `json:"brain_provider"` // Which one is active for Blady
-	TimeoutSeconds         int      `json:"timeout_seconds"`
-	TranscriptionServer    string   `json:"transcription_server"`
-	TranscriptionServerKey string   `json:"transcription_server_key"`
-	TranscriptionModel     string   `json:"transcription_model"`
+	Language Language `json:"language"`
+
+	// OpenAI-compatible v1 API (Gufo, llama.cpp, Ollama /v1, etc.)
+	OpenAIBaseURL         string   `json:"openai_base_url,omitempty"`
+	OpenAIAPIKey          string   `json:"openai_api_key,omitempty"`
+	OpenAIModel           string   `json:"openai_model,omitempty"`
+	OpenAITemperature     *float64 `json:"openai_temperature,omitempty"`
+	OpenAIMaxTokens       int      `json:"openai_max_tokens,omitempty"`
+	OpenAIReasoningEffort string   `json:"openai_reasoning_effort,omitempty"`
+
+	// Legacy Ollama fields retained for backwards-compatible loading
+	OllamaHost  string `json:"ollama_host,omitempty"`
+	OllamaPort  string `json:"ollama_port,omitempty"`
+	OllamaModel string `json:"ollama_model,omitempty"`
+
+	CerebrasKey            string `json:"cerebras_key"`
+	CerebrasModel          string `json:"cerebras_model"`
+	BrainProvider          string `json:"brain_provider"` // "openai" (or legacy "ollama"), "cerebras", "none"
+	TimeoutSeconds         int    `json:"timeout_seconds"`
+	TranscriptionServer    string `json:"transcription_server"`
+	TranscriptionServerKey string `json:"transcription_server_key"`
+	TranscriptionModel     string `json:"transcription_model"`
+}
+
+// NormalizedBrainProvider maps legacy "ollama" to "openai".
+func (c Config) NormalizedBrainProvider() string {
+	p := strings.ToLower(strings.TrimSpace(c.BrainProvider))
+	if p == "ollama" {
+		return "openai"
+	}
+	if p == "" {
+		return "none"
+	}
+	return p
+}
+
+// EffectiveOpenAI resolves the effective OpenAI-compatible v1 base URL, API key, and model,
+// falling back to legacy Ollama fields if present.
+func (c Config) EffectiveOpenAI() (baseURL, apiKey, model string) {
+	baseURL = strings.TrimSpace(c.OpenAIBaseURL)
+	if baseURL == "" {
+		host := strings.TrimSpace(c.OllamaHost)
+		if host != "" {
+			if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
+				host = "http://" + host
+			}
+			host = strings.TrimRight(host, "/")
+			port := strings.TrimSpace(c.OllamaPort)
+			if port != "" && !strings.Contains(strings.TrimPrefix(strings.TrimPrefix(host, "http://"), "https://"), ":") {
+				baseURL = fmt.Sprintf("%s:%s/v1", host, port)
+			} else {
+				baseURL = host + "/v1"
+			}
+		} else {
+			baseURL = "http://127.0.0.1:8080/v1"
+		}
+	}
+	apiKey = strings.TrimSpace(c.OpenAIAPIKey)
+	model = strings.TrimSpace(c.OpenAIModel)
+	if model == "" {
+		model = strings.TrimSpace(c.OllamaModel)
+	}
+	return baseURL, apiKey, model
 }
 
 type Kernel struct {
@@ -94,15 +146,15 @@ func NewKernel(configDir string) *Kernel {
 	return &Kernel{
 		ConfigPath: filepath.Join(configDir, "batata.json"),
 		Config: Config{
-			Language:            LangEnglish, // Default fallack
-			BrainProvider:       "none",
-			TimeoutSeconds:      180,
-			OllamaHost:          "http://localhost",
-			OllamaPort:          "11434",
-			OllamaModel:         "qwen3:8b",
-			CerebrasModel:       "gpt-oss-120b",
-			TranscriptionServer: "http://localhost:8000",
-			TranscriptionModel:  "Systran/faster-whisper-large-v3",
+			Language:              LangEnglish, // Default fallback
+			BrainProvider:         "none",
+			TimeoutSeconds:        180,
+			OpenAIBaseURL:         "http://127.0.0.1:8080/v1",
+			OpenAIModel:           "Qwen4-35B-A3B",
+			OpenAIReasoningEffort: "medium",
+			CerebrasModel:         "gpt-oss-120b",
+			TranscriptionServer:   "http://localhost:8000",
+			TranscriptionModel:    "Systran/faster-whisper-large-v3",
 		},
 		State: StateIdle,
 	}
@@ -113,7 +165,33 @@ func (k *Kernel) Load() error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, &k.Config)
+	var raw struct {
+		OpenAIBaseURL string `json:"openai_base_url"`
+		OpenAIModel   string `json:"openai_model"`
+	}
+	_ = json.Unmarshal(data, &raw)
+
+	if err := json.Unmarshal(data, &k.Config); err != nil {
+		return err
+	}
+	// Transparently migrate legacy Ollama settings to OpenAI-compatible v1 fields in memory.
+	if strings.EqualFold(k.Config.BrainProvider, "ollama") {
+		k.Config.BrainProvider = "openai"
+		if strings.TrimSpace(raw.OpenAIBaseURL) == "" && strings.TrimSpace(k.Config.OllamaHost) != "" {
+			k.Config.OpenAIBaseURL = ""
+		}
+		if strings.TrimSpace(raw.OpenAIModel) == "" && strings.TrimSpace(k.Config.OllamaModel) != "" {
+			k.Config.OpenAIModel = ""
+		}
+		baseURL, _, model := k.Config.EffectiveOpenAI()
+		if k.Config.OpenAIBaseURL == "" {
+			k.Config.OpenAIBaseURL = baseURL
+		}
+		if k.Config.OpenAIModel == "" {
+			k.Config.OpenAIModel = model
+		}
+	}
+	return nil
 }
 
 func (k *Kernel) Save() error {
@@ -223,7 +301,7 @@ func (k *Kernel) HandleMessage(msgText string, senderJID, chatJID types.JID, sen
 	case StateSetupLLMChoice:
 		switch cleanMsg {
 		case "1":
-			k.Config.BrainProvider = "ollama"
+			k.Config.BrainProvider = "openai"
 			k.State = StateSetupOllama
 			k.tempInputStep = 0
 			sendFunc(msg(k.s(func(s Strings) string { return s.OllamaHost })))
@@ -244,15 +322,19 @@ func (k *Kernel) HandleMessage(msgText string, senderJID, chatJID types.JID, sen
 	case StateSetupOllama:
 		switch k.tempInputStep {
 		case 0:
-			k.Config.OllamaHost = cleanMsg
+			k.Config.OpenAIBaseURL = cleanMsg
 			k.tempInputStep++
 			sendFunc(msg(k.s(func(s Strings) string { return s.OllamaPort })))
 		case 1:
-			k.Config.OllamaPort = cleanMsg
+			if strings.EqualFold(cleanMsg, "none") || strings.EqualFold(cleanMsg, "default") {
+				k.Config.OpenAIAPIKey = ""
+			} else {
+				k.Config.OpenAIAPIKey = cleanMsg
+			}
 			k.tempInputStep++
 			sendFunc(msg(k.s(func(s Strings) string { return s.OllamaModel })))
 		case 2:
-			k.Config.OllamaModel = cleanMsg
+			k.Config.OpenAIModel = cleanMsg
 			k.askTranscriptionConfig(sendFunc)
 		}
 		return true
@@ -298,7 +380,7 @@ func (k *Kernel) HandleMessage(msgText string, senderJID, chatJID types.JID, sen
 			sendFunc(menu(k.s(func(s Strings) string { return s.ChooseLLM + "\n" + s.LLMOptions })))
 		case "3":
 			k.State = StateSetBrain
-			sendFunc(menu(k.s(func(s Strings) string { return s.SetBrain + "\n1. Ollama\n2. Cerebras\n3. None" })))
+			sendFunc(menu(k.s(func(s Strings) string { return s.SetBrain + "\n1. OpenAI-Compatible (Gufo / llama.cpp / Ollama)\n2. Cerebras\n3. None" })))
 		case "4":
 			k.State = StateSetupTranscription
 			k.tempInputStep = 0
@@ -320,7 +402,7 @@ func (k *Kernel) HandleMessage(msgText string, senderJID, chatJID types.JID, sen
 	case StateSetBrain:
 		switch cleanMsg {
 		case "1":
-			k.Config.BrainProvider = "ollama"
+			k.Config.BrainProvider = "openai"
 			sendFunc(msg(k.s(func(s Strings) string { return s.BrainSetOllama })))
 		case "2":
 			k.Config.BrainProvider = "cerebras"
@@ -402,8 +484,8 @@ func (k *Kernel) finishConfig(sendFunc func(string)) {
 	k.Save()
 
 	// Notify about brain setting
-	switch k.Config.BrainProvider {
-	case "ollama":
+	switch k.Config.NormalizedBrainProvider() {
+	case "openai":
 		sendFunc(msg(k.s(func(s Strings) string { return s.BrainSetOllama })))
 	case "cerebras":
 		sendFunc(msg(k.s(func(s Strings) string { return s.BrainSetCerebras })))

@@ -396,25 +396,48 @@
               <div class="stack">
                 <label>Brain Provider
                   <select id="cfg-brain-provider">
-                    <option value="ollama">Ollama (Local)</option>
+                    <option value="openai">OpenAI-Compatible v1 (Gufo / llama.cpp / Ollama)</option>
                     <option value="cerebras">Cerebras (Cloud)</option>
                     <option value="none">None (Offline)</option>
                   </select>
                 </label>
 
-                <div id="cfg-ollama-group" class="item-box stack">
-                  <div class="strong small">Ollama Settings</div>
+                <div id="cfg-openai-group" class="item-box stack">
+                  <div class="card-header">
+                    <div class="strong small">OpenAI-Compatible v1 Engine <span id="cfg-openai-badge" class="pill muted"></span></div>
+                  </div>
+                  <div id="openai-preset-buttons" class="toolbar-inline"></div>
+                  <label>Base URL (<code>.../v1</code>)
+                    <input id="cfg-openai-base-url" type="text" placeholder="http://127.0.0.1:8080/v1">
+                  </label>
+                  <label>Model (click Test Connection to auto-discover from <code>/v1/models</code>)
+                    <input id="cfg-openai-model" type="text" list="openai-models-list" placeholder="Qwen4-35B-A3B">
+                    <datalist id="openai-models-list"></datalist>
+                  </label>
+                  <label>API Key (optional — leave blank to keep current)
+                    <input id="cfg-openai-key" type="password" autocomplete="off" placeholder="Optional Bearer token">
+                  </label>
+                  <label class="toggle-label">
+                    <input id="cfg-clear-openai-key" type="checkbox"> Clear stored API key
+                  </label>
                   <div class="form-grid">
-                    <label>Host
-                      <input id="cfg-ollama-host" type="text" placeholder="http://localhost">
+                    <label>Reasoning Effort (Gufo / thinking models)
+                      <select id="cfg-openai-reasoning">
+                        <option value="">Server default</option>
+                        <option value="none">none (fastest JSON)</option>
+                        <option value="minimal">minimal</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                      </select>
                     </label>
-                    <label>Port
-                      <input id="cfg-ollama-port" type="text" placeholder="11434">
+                    <label>Temperature (optional, 0–2)
+                      <input id="cfg-openai-temp" type="number" min="0" max="2" step="0.05" placeholder="0.2">
                     </label>
                   </div>
-                  <label>Model
-                    <input id="cfg-ollama-model" type="text" list="ollama-models-list" placeholder="qwen3:8b">
-                    <datalist id="ollama-models-list"></datalist>
+                  <label>Max Tokens (0 = server default)
+                    <input id="cfg-openai-max-tokens" type="number" min="0" step="256" value="0">
                   </label>
                 </div>
 

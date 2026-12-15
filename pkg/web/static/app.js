@@ -600,6 +600,14 @@
     document.getElementById('log-response').textContent = data.response || '(no response file)';
   }
 
+  function updateProviderVisibility() {
+    const p = document.getElementById('cfg-brain-provider')?.value || 'none';
+    const openaiGroup = document.getElementById('cfg-openai-group');
+    const cerebrasGroup = document.getElementById('cfg-cerebras-group');
+    if (openaiGroup) openaiGroup.classList.toggle('hidden', p !== 'openai');
+    if (cerebrasGroup) cerebrasGroup.classList.toggle('hidden', p !== 'cerebras');
+  }
+
   async function loadConfig() {
     const data = await api('/api/config');
     const b = data.batata || {};
@@ -612,9 +620,14 @@
     langSelect.value = String(b.language || 2);
 
     document.getElementById('cfg-brain-provider').value = b.brain_provider || 'none';
-    document.getElementById('cfg-ollama-host').value = b.ollama_host || 'http://localhost';
-    document.getElementById('cfg-ollama-port').value = b.ollama_port || '11434';
-    document.getElementById('cfg-ollama-model').value = b.ollama_model || '';
+    document.getElementById('cfg-openai-base-url').value = b.openai_base_url || 'http://127.0.0.1:8080/v1';
+    document.getElementById('cfg-openai-model').value = b.openai_model || '';
+    document.getElementById('cfg-openai-key').value = '';
+    document.getElementById('cfg-clear-openai-key').checked = false;
+    document.getElementById('cfg-openai-reasoning').value = b.openai_reasoning_effort || '';
+    document.getElementById('cfg-openai-temp').value = (b.openai_temperature !== null && b.openai_temperature !== undefined) ? b.openai_temperature : '';
+    document.getElementById('cfg-openai-max-tokens').value = b.openai_max_tokens || 0;
+
     document.getElementById('cfg-cerebras-model').value = b.cerebras_model || '';
     document.getElementById('cfg-cerebras-key').value = '';
     document.getElementById('cfg-clear-cerebras-key').checked = false;
@@ -624,6 +637,30 @@
     document.getElementById('cfg-transcription-model').value = b.transcription_model || '';
     document.getElementById('cfg-transcription-key').value = '';
     document.getElementById('cfg-clear-transcription-key').checked = false;
+
+    const oBadge = document.getElementById('cfg-openai-badge');
+    oBadge.textContent = b.openai_api_key_configured ? 'key configured' : 'no key';
+    oBadge.className = 'pill ' + (b.openai_api_key_configured ? 'ok' : 'muted');
+
+    const presetsEl = document.getElementById('openai-preset-buttons');
+    const presets = data.openai_presets || [];
+    presetsEl.innerHTML = presets.map(p =>
+      `<button type="button" class="btn small" data-preset-id="${esc(p.id)}">${esc(p.label)}</button>`
+    ).join('');
+    presetsEl.querySelectorAll('[data-preset-id]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = presets.find(x => x.id === btn.dataset.presetId);
+        if (!p) return;
+        document.getElementById('cfg-brain-provider').value = 'openai';
+        document.getElementById('cfg-openai-base-url').value = p.base_url;
+        if (p.model) document.getElementById('cfg-openai-model').value = p.model;
+        document.getElementById('cfg-openai-reasoning').value = p.reasoning_effort || '';
+        updateProviderVisibility();
+        showToast(`Preset applied: ${p.label}`);
+      });
+    });
+
+    updateProviderVisibility();
 
     const cBadge = document.getElementById('cfg-cerebras-badge');
     cBadge.textContent = b.cerebras_key_configured ? `key: ${b.cerebras_key_source}` : 'no key';
@@ -696,27 +733,39 @@
     document.getElementById('logs-tag-filter').addEventListener('change', loadLLMLogs);
 
     // Config save & live LLM test
+    document.getElementById('cfg-brain-provider').addEventListener('change', updateProviderVisibility);
+
     document.getElementById('config-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
+        const tempRaw = document.getElementById('cfg-openai-temp').value.trim();
+        const payload = {
+          brain_provider: document.getElementById('cfg-brain-provider').value,
+          language: parseInt(document.getElementById('cfg-language').value, 10),
+          openai_base_url: document.getElementById('cfg-openai-base-url').value,
+          openai_model: document.getElementById('cfg-openai-model').value,
+          openai_api_key: document.getElementById('cfg-openai-key').value,
+          clear_openai_api_key: document.getElementById('cfg-clear-openai-key').checked,
+          openai_reasoning_effort: document.getElementById('cfg-openai-reasoning').value,
+          openai_max_tokens: parseInt(document.getElementById('cfg-openai-max-tokens').value, 10) || 0,
+          cerebras_model: document.getElementById('cfg-cerebras-model').value,
+          cerebras_key: document.getElementById('cfg-cerebras-key').value,
+          clear_cerebras_key: document.getElementById('cfg-clear-cerebras-key').checked,
+          timeout_seconds: parseInt(document.getElementById('cfg-timeout').value, 10),
+          blady_log_llm: document.getElementById('cfg-log-llm').checked,
+          transcription_server: document.getElementById('cfg-transcription-server').value,
+          transcription_model: document.getElementById('cfg-transcription-model').value,
+          transcription_server_key: document.getElementById('cfg-transcription-key').value,
+          clear_transcription_key: document.getElementById('cfg-clear-transcription-key').checked,
+        };
+        if (tempRaw === '') {
+          payload.clear_openai_temperature = true;
+        } else {
+          payload.openai_temperature = parseFloat(tempRaw);
+        }
         await api('/api/config', {
           method: 'PUT',
-          body: JSON.stringify({
-            brain_provider: document.getElementById('cfg-brain-provider').value,
-            language: parseInt(document.getElementById('cfg-language').value, 10),
-            ollama_host: document.getElementById('cfg-ollama-host').value,
-            ollama_port: document.getElementById('cfg-ollama-port').value,
-            ollama_model: document.getElementById('cfg-ollama-model').value,
-            cerebras_model: document.getElementById('cfg-cerebras-model').value,
-            cerebras_key: document.getElementById('cfg-cerebras-key').value,
-            clear_cerebras_key: document.getElementById('cfg-clear-cerebras-key').checked,
-            timeout_seconds: parseInt(document.getElementById('cfg-timeout').value, 10),
-            blady_log_llm: document.getElementById('cfg-log-llm').checked,
-            transcription_server: document.getElementById('cfg-transcription-server').value,
-            transcription_model: document.getElementById('cfg-transcription-model').value,
-            transcription_server_key: document.getElementById('cfg-transcription-key').value,
-            clear_transcription_key: document.getElementById('cfg-clear-transcription-key').checked,
-          }),
+          body: JSON.stringify(payload),
         });
         showToast('Configuration saved and applied live');
         await loadConfig();
@@ -734,9 +783,9 @@
           method: 'POST',
           body: JSON.stringify({
             brain_provider: document.getElementById('cfg-brain-provider').value,
-            ollama_host: document.getElementById('cfg-ollama-host').value,
-            ollama_port: document.getElementById('cfg-ollama-port').value,
-            ollama_model: document.getElementById('cfg-ollama-model').value,
+            openai_base_url: document.getElementById('cfg-openai-base-url').value,
+            openai_api_key: document.getElementById('cfg-openai-key').value,
+            openai_model: document.getElementById('cfg-openai-model').value,
             cerebras_key: document.getElementById('cfg-cerebras-key').value,
             cerebras_model: document.getElementById('cfg-cerebras-model').value,
           }),
@@ -744,8 +793,12 @@
         if (res.ok) {
           const models = res.models || [];
           box.innerHTML = `<span class="pill ok">OK</span> Connected to <strong>${esc(res.provider)}</strong> (${models.length} models found)`;
-          if (res.provider === 'ollama') {
-            document.getElementById('ollama-models-list').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
+          if (res.provider === 'openai') {
+            document.getElementById('openai-models-list').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
+            const modelInput = document.getElementById('cfg-openai-model');
+            if (models.length === 1 && !modelInput.value.trim()) {
+              modelInput.value = models[0];
+            }
           } else if (res.provider === 'cerebras' && models.length) {
             document.getElementById('cerebras-models-list').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
           }

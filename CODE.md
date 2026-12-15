@@ -58,11 +58,11 @@ The project is structured as a Go application with modular internal packages loc
 
 - **Purpose**: Mutex-synchronized, atomic file-based CRUD for tasks (`TaskManager`) and active per-contact behaviors (`BehaviorManager`), with `0600` file permissions.
 
-#### [`pkg/llm`](./pkg/llm), [`pkg/cerebras`](./pkg/cerebras), [`pkg/ollama`](./pkg/ollama)
+#### [`pkg/llm`](./pkg/llm), [`pkg/cerebras`](./pkg/cerebras), [`pkg/openai`](./pkg/openai)
 
 **LLM Client Interface & Providers.**
 
-- **Purpose**: Context-aware `llm.Client` interface (`Chat(ctx, messages, options)`), typed `llm.AuthError` for fast-fail `401`/`403` dead-token detection, provider implementations (`cerebras`, `ollama`) with cancellable retries and auth/health probes (`CheckAuth`/`CheckHealth`), and secret-redacting `0600` LLM logging (`pkg/llm/logger.go`, disable via `BLADY_LOG_LLM=0`).
+- **Purpose**: Context-aware `llm.Client` interface (`Chat(ctx, messages, options)`), typed `llm.AuthError` for fast-fail `401`/`403` dead-token detection, provider implementations (`cerebras`, `openai` for any OpenAI-compatible `/v1` server including Gufo `gufo-org/gufo`, `llama.cpp`/`llama-server`, and Ollama `/v1` with `reasoning_effort`, `/v1/models` discovery, and cancellable retries), and secret-redacting `0600` LLM logging (`pkg/llm/logger.go`, disable via `BLADY_LOG_LLM=0`).
 
 #### [`pkg/history`](./pkg/history)
 
