@@ -139,3 +139,17 @@ func TestMemoryActions(t *testing.T) {
 		t.Errorf("Expected 'New content only', got '%s'", string(content))
 	}
 }
+
+func TestCreateTaskAction_ExactContactValidation(t *testing.T) {
+	act := &CreateTaskAction{
+		GetContacts: func() string {
+			return `[{"num":"5491112345678@s.whatsapp.net","set_name":"Alice"}]`
+		},
+	}
+	if !act.isValidContact("5491112345678@s.whatsapp.net") {
+		t.Fatal("expected exact JID to be valid")
+	}
+	if act.isValidContact("1234") || act.isValidContact("@s.whatsapp.net") {
+		t.Fatal("expected partial substring to be rejected")
+	}
+}

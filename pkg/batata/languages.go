@@ -22,6 +22,44 @@ const (
 	LangIndonesian Language = 15
 )
 
+// PromptName returns the English name of the language for LLM system prompts.
+func (l Language) PromptName() string {
+	switch l {
+	case LangSpanish:
+		return "Spanish"
+	case LangEnglish:
+		return "English"
+	case LangHindi:
+		return "Hindi"
+	case LangPortuguese:
+		return "Portuguese"
+	case LangBengali:
+		return "Bengali"
+	case LangRussian:
+		return "Russian"
+	case LangJapanese:
+		return "Japanese"
+	case LangPunjabi:
+		return "Punjabi"
+	case LangVietnamese:
+		return "Vietnamese"
+	case LangGerman:
+		return "German"
+	case LangFrench:
+		return "French"
+	case LangItalian:
+		return "Italian"
+	case LangArabic:
+		return "Arabic"
+	case LangTurkish:
+		return "Turkish"
+	case LangIndonesian:
+		return "Indonesian"
+	default:
+		return "English"
+	}
+}
+
 var SupportedLanguages = []string{
 	"Español (Spanish)",
 	"English",

@@ -32,3 +32,12 @@ Using **local LLMs** (via Ollama):
 - **Media Storage**: Any media downloaded to `plain_media/` is stored as **plain files**.
 
 **Taking care of your local filesystem security is YOUR responsibility.** If someone has access to your machine, they have access to Blady's soul (and will be able to impersonate you in whatsapp, read all your messages, etc.)
+
+### 4. Execution Safety Guardrails
+
+To limit prompt-injection blast radius when Blady talks to untrusted third parties:
+
+- **Per-Mode Action Allowlists**: Task and Behavior modes enforce strict deny-by-default action allowlists at both prompt and execution time (blocking task creation/deletion, behavior changes, global memory edits, and contact search from external chats).
+- **Universal Fail-Closed Watcher**: All external/side-effecting actions (`response`, `button_response`, `send_media`, and custom HTTP actions in non-command modes) pass through deterministic guardrails (rate limits, secret-leak checks, message bounds) and the LLM Watcher. Any error or non-`proceed` verdict blocks execution until explicitly released via `LET IT BE` (or `LET IT BE <id>`).
+- **Network & Path Hardening**: Custom HTTP actions block cloud metadata endpoints and private/loopback networks by default (opt-in via `allow_private_networks` or `allowed_hosts`), escape URL parameters, cap responses at 64 KB, and frame responses as untrusted data. Behavior names and media extensions are sanitized against path traversal.
+- **File Permissions & Logging**: Config, task/behavior state, and LLM logs are written with owner-only `0600` permissions, configured API keys are redacted from LLM logs, and LLM prompt logging can be disabled by setting `BLADY_LOG_LLM=0`.

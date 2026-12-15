@@ -140,3 +140,36 @@ func TestCustomAction_Templating(t *testing.T) {
 		t.Errorf("Expected query param extra=val in URL %s", receivedURL)
 	}
 }
+
+func TestCustomAction_SSRFBlockedByDefault(t *testing.T) {
+	action := &CustomAction{
+		Config: CustomActionConfig{
+			Name:   "ssrf_test",
+			Method: "GET",
+			URL:    "http://127.0.0.1:8080/internal",
+		},
+	}
+	if err := action.Execute(ActionContext{}, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("expected loopback URL to be blocked when AllowPrivateNetworks is false")
+	}
+
+	metaAction := &CustomAction{
+		Config: CustomActionConfig{
+			Name:                 "meta_test",
+			Method:               "GET",
+			URL:                  "http://169.254.169.254/latest/meta-data",
+			AllowPrivateNetworks: true,
+		},
+	}
+	if err := metaAction.Execute(ActionContext{}, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("expected cloud metadata URL to always be blocked")
+	}
+}
+
+func TestCustomAction_DefaultAllowedModes(t *testing.T) {
+	action := &CustomAction{Config: CustomActionConfig{Name: "hook"}}
+	modes := action.AllowedModes()
+	if len(modes) != 1 || modes[0] != "command" {
+		t.Fatalf("expected default AllowedModes [command], got %v", modes)
+	}
+}

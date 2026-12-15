@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"whatsabladerunner/pkg/bot"
-	"whatsabladerunner/pkg/bot/actions"
 	"whatsabladerunner/pkg/llm"
 	"whatsabladerunner/pkg/tasks"
 	"whatsabladerunner/pkg/workflow"
@@ -12,9 +11,11 @@ import (
 
 // BotProcessStep calls the bot to process the message.
 type BotProcessStep struct {
-	Bot         *bot.Bot
-	Mode        string
-	ContextMsgs []string
+	Bot            *bot.Bot
+	Mode           string
+	ContextMsgs    []string
+	SendFunc       func(string)
+	SendMasterFunc func(string)
 }
 
 func (s *BotProcessStep) Name() string {
@@ -27,7 +28,7 @@ func (s *BotProcessStep) Execute(ctx context.Context, input interface{}) (interf
 		return nil, fmt.Errorf("expected string input")
 	}
 
-	response, err := s.Bot.Process(ctx, s.Mode, msg, s.ContextMsgs)
+	response, err := s.Bot.ProcessCommand(ctx, s.Mode, msg, s.ContextMsgs, s.SendFunc, s.SendMasterFunc)
 	if err != nil {
 		return nil, fmt.Errorf("bot process failed: %w", err)
 	}
@@ -35,40 +36,37 @@ func (s *BotProcessStep) Execute(ctx context.Context, input interface{}) (interf
 	return response, nil
 }
 
-// ResponseHandlerStep removed as Bot handles it now.
-
 type CommandWorkflow struct {
-	Bot      *bot.Bot
-	SendFunc func(string)
-	Contacts string
+	Bot            *bot.Bot
+	SendFunc       func(string)
+	SendMasterFunc func(string)
 }
 
+// NewCommandWorkflowWithBot reuses an existing Bot instance for command execution.
+func NewCommandWorkflowWithBot(b *bot.Bot, sendFunc func(string), sendMasterFunc func(string)) *CommandWorkflow {
+	return &CommandWorkflow{
+		Bot:            b,
+		SendFunc:       sendFunc,
+		SendMasterFunc: sendMasterFunc,
+	}
+}
+
+// NewCommandWorkflow creates a standalone CommandWorkflow with a dedicated Bot instance.
 func NewCommandWorkflow(client llm.Client, sendFunc func(string), sendMasterFunc func(string), contacts string, startTaskCallback func(*tasks.Task), reporter tasks.Reporter, searchFunc func(string) string) *CommandWorkflow {
-	// Assuming config is in "config" dir relative to CWD
-	// Pass sendFunc to Bot so it can handle response actions.
 	b := bot.NewBot(client, "config", sendFunc, sendMasterFunc, contacts, reporter)
 	b.StartTaskCallback = startTaskCallback
-	if searchFunc != nil {
-		b.SearchContactsFunc = searchFunc
-		b.ActionRegistry.Register(&actions.SearchContactsAction{
-			SearchFunc: searchFunc,
-		})
-	}
-	return &CommandWorkflow{
-		Bot:      b,
-		SendFunc: sendFunc,
-		Contacts: contacts,
-	}
+	b.RegisterSearchContacts(searchFunc)
+	return NewCommandWorkflowWithBot(b, sendFunc, sendMasterFunc)
 }
 
 func (c *CommandWorkflow) Run(ctx context.Context, input string, contextMsgs []string) {
 	processStep := &BotProcessStep{
-		Bot:         c.Bot,
-		Mode:        "command",
-		ContextMsgs: contextMsgs,
+		Bot:            c.Bot,
+		Mode:           bot.ModeCommand,
+		ContextMsgs:    contextMsgs,
+		SendFunc:       c.SendFunc,
+		SendMasterFunc: c.SendMasterFunc,
 	}
-
-	// responseStep is no longer needed as Bot handles the response action directly.
 
 	wf := workflow.NewWorkflow("Command Workflow", processStep)
 

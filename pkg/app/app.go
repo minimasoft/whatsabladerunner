@@ -1,0 +1,300 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+
+	"whatsabladerunner/pkg/agent"
+	"whatsabladerunner/pkg/batata"
+	"whatsabladerunner/pkg/bot"
+	"whatsabladerunner/pkg/buttons"
+	"whatsabladerunner/pkg/cerebras"
+	"whatsabladerunner/pkg/history"
+	"whatsabladerunner/pkg/llm"
+	"whatsabladerunner/pkg/locks"
+	"whatsabladerunner/pkg/ollama"
+	"whatsabladerunner/pkg/safety"
+	"whatsabladerunner/pkg/whatsapp"
+)
+
+const (
+	BotPrefix         = "[Blady] : "
+	maxConcurrentJobs = 16
+)
+
+// App holds all application dependencies without package-level mutable globals.
+type App struct {
+	WhatsApp    *whatsmeow.Client
+	Batata      *batata.Kernel
+	Bot         *bot.Bot
+	History     *history.HistoryStore
+	ConvManager *agent.ConversationManager
+	TaskLocks   *locks.KeyedMutex
+	Buttons     *buttons.Manager
+	Withheld    *safety.WithheldStore
+	Guard       *safety.DeterministicGuard
+
+	rootCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	sem     chan struct{}
+}
+
+// New constructs and wires an App instance.
+func New(waClient *whatsmeow.Client, historyStore *history.HistoryStore, configDir string) *App {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	kernel := batata.NewKernel(configDir)
+	if err := kernel.Load(); err != nil {
+		fmt.Println("No Batata config found (or error), starting in Setup Mode.")
+	}
+
+	a := &App{
+		WhatsApp:    waClient,
+		Batata:      kernel,
+		History:     historyStore,
+		ConvManager: agent.NewConversationManager(),
+		TaskLocks:   locks.New(),
+		Buttons:     buttons.NewManager(),
+		Withheld:    safety.NewWithheldStore(),
+		Guard:       safety.NewDeterministicGuard(safety.GuardConfig{}),
+		rootCtx:     ctx,
+		cancel:      cancel,
+		sem:         make(chan struct{}, maxConcurrentJobs),
+	}
+
+	sendMaster := func(msg string) {
+		if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
+			ownJID := a.WhatsApp.Store.ID.ToNonAD()
+			_, err := whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, ownJID, &waProto.Message{
+				Conversation: proto.String(msg),
+			})
+			if err != nil {
+				fmt.Printf("Failed to send master message: %v\n", err)
+			}
+		}
+	}
+
+	b := bot.NewBot(nil, configDir, nil, sendMaster, "[]", kernel)
+	b.Guard = a.Guard
+	b.ContactsFunc = a.GetAllContactsJSON
+	b.SendMediaFunc = a.SendMedia
+	b.CheckMediaAccess = a.checkMediaAccess
+	b.LanguageFunc = func() string {
+		return a.Batata.GetConfig().Language.PromptName()
+	}
+	b.RegisterSearchContacts(a.SearchContacts)
+
+	b.OnWatcherBlock = func(actionType string, summary string, targetChatID string, replay func() error) {
+		id := a.Withheld.Add(actionType, summary, targetChatID, replay)
+		fmt.Printf("[Watcher] Stored withheld action #%d (%s) for LET IT BE override\n", id, actionType)
+	}
+	b.StartTaskCallback = a.StartTask
+	b.ResumeTaskCallback = a.ResumeTask
+	a.Bot = b
+
+	a.ReinitLLM(types.EmptyJID)
+	return a
+}
+
+// Done returns a channel closed when shutdown is requested.
+func (a *App) Done() <-chan struct{} {
+	return a.rootCtx.Done()
+}
+
+// RequestShutdown triggers a graceful shutdown (used by Batata kill command).
+func (a *App) RequestShutdown() {
+	a.cancel()
+}
+
+// Shutdown cancels background work, waits up to timeout for goroutines to drain,
+// disconnects WhatsApp, and closes SQLite storage.
+func (a *App) Shutdown(timeout time.Duration) {
+	a.cancel()
+	a.ConvManager.CancelAll()
+
+	done := make(chan struct{})
+	go func() {
+		a.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		fmt.Println("[App] Shutdown timed out waiting for background workers")
+	}
+
+	if a.WhatsApp != nil {
+		a.WhatsApp.Disconnect()
+	}
+	if a.History != nil {
+		_ = a.History.Close()
+	}
+}
+
+// spawn runs fn inside a bounded, panic-recovered, WaitGroup-tracked goroutine.
+func (a *App) spawn(name string, fn func(ctx context.Context)) {
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("[App] Recovered panic in %s: %v\n", name, r)
+			}
+		}()
+
+		select {
+		case a.sem <- struct{}{}:
+			defer func() { <-a.sem }()
+		case <-a.rootCtx.Done():
+			return
+		}
+
+		fn(a.rootCtx)
+	}()
+}
+
+// ReinitLLM initializes or updates the active LLM client based on Batata config.
+func (a *App) ReinitLLM(notifyJID types.JID) {
+	cfg := a.Batata.GetConfig()
+	fmt.Printf("Re-initializing LLM. Provider: %s\n", cfg.BrainProvider)
+
+	llm.SetRedactedSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+	if a.Guard != nil {
+		a.Guard.SetSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+	}
+
+	var providerName, modelName string
+	var newClient llm.Client
+
+	errorHandler := func(err error) {
+		fmt.Printf("LLM Error Handler triggered: %v\n", err)
+		a.Batata.ReportLLMError(err, func(msg string) {
+			if a.WhatsApp != nil && a.WhatsApp.Store.ID != nil {
+				selfJID := a.WhatsApp.Store.ID.ToNonAD()
+				_, _ = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, selfJID, &waProto.Message{
+					Conversation: proto.String(msg),
+				})
+			}
+		})
+	}
+
+	switch cfg.BrainProvider {
+	case "cerebras":
+		key := cfg.CerebrasKey
+		if key == "" {
+			content, _ := os.ReadFile("config/keys/cerebras.txt")
+			key = strings.TrimSpace(string(content))
+		}
+		model := cfg.CerebrasModel
+		if model == "" {
+			model = "gpt-oss-120b"
+		}
+		providerName = "Cerebras"
+		modelName = model
+
+		client, err := cerebras.NewClientWithKey(key, model)
+		if err != nil {
+			fmt.Printf("Failed to initialize Cerebras client: %v\n", err)
+		} else {
+			client.ErrorHandler = errorHandler
+			newClient = client
+		}
+	case "ollama":
+		host := cfg.OllamaHost
+		if host == "" {
+			host = "http://localhost"
+		}
+		port := cfg.OllamaPort
+		if port == "" {
+			port = "11434"
+		}
+		model := cfg.OllamaModel
+		if model == "" {
+			model = "qwen3:8b"
+		}
+		providerName = "Ollama"
+		modelName = model
+
+		url := host
+		if !strings.HasPrefix(url, "http") {
+			url = "http://" + url
+		}
+		fullURL := fmt.Sprintf("%s:%s", url, port)
+
+		client := ollama.NewClient(fullURL, model)
+		client.ErrorHandler = errorHandler
+		newClient = client
+	default:
+		fmt.Println("LLM Provider is NONE.")
+		providerName = "None"
+	}
+
+	if a.Bot != nil {
+		a.Bot.SetClient(newClient)
+	}
+
+	if !notifyJID.IsEmpty() && cfg.BrainProvider != "none" {
+		msgTemplate := batata.GetString(cfg.Language, func(s batata.Strings) string { return s.BladyRunning })
+		msgText := fmt.Sprintf(msgTemplate, providerName, modelName)
+
+		a.spawn("notify-llm-init", func(ctx context.Context) {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+			if a.WhatsApp != nil {
+				if _, err := whatsapp.SendWithStealth(ctx, a.WhatsApp, notifyJID, &waProto.Message{
+					Conversation: proto.String(msgText),
+				}); err != nil {
+					fmt.Printf("Failed to send Blady activation message: %v\n", err)
+				}
+			}
+		})
+	}
+}
+
+// StartPostConnectSetup checks if Batata setup is needed after WhatsApp connects.
+func (a *App) StartPostConnectSetup() {
+	if a.WhatsApp == nil || a.WhatsApp.Store.ID == nil {
+		return
+	}
+	selfJID := a.WhatsApp.Store.ID.ToNonAD()
+	sendToSelf := func(msg string) {
+		_, _ = whatsapp.SendWithStealth(a.rootCtx, a.WhatsApp, selfJID, &waProto.Message{
+			Conversation: proto.String(msg),
+		})
+	}
+
+	if _, err := os.Stat(a.Batata.ConfigPath); os.IsNotExist(err) {
+		fmt.Println("Starting Batata Setup via WhatsApp...")
+		a.spawn("batata-setup", func(ctx context.Context) {
+			select {
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+				return
+			}
+			a.Batata.StartSetup(sendToSelf)
+		})
+	} else {
+		a.spawn("llm-startup-notify", func(ctx context.Context) {
+			select {
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+				return
+			}
+			a.ReinitLLM(selfJID)
+		})
+	}
+}

@@ -27,11 +27,13 @@ type Bot struct {
 
 	SendFunc               func(string)
 	SendMasterFunc         func(string)
-	SendButtonResponseFunc func(displayText, buttonID string)  // For sending button responses
-	SendMediaFunc          func(chatJID string, mediaID int64) // For sending media back
-	Contacts               string                              // JSON formatted string of contacts
-	StartTaskCallback      func(*tasks.Task)                   // Called when a task is confirmed to start it
-	ResumeTaskCallback     func(*tasks.Task)                   // Called when a task is resumed
+	SendButtonResponseFunc func(displayText, buttonID string)
+	SendMediaFunc          func(chatJID string, mediaID int64)
+	Contacts               string
+	ContactsFunc           func() string
+	StartTaskCallback      func(*tasks.Task)
+	ResumeTaskCallback     func(*tasks.Task)
+	LanguageFunc           func() string
 
 	// Guard provides deterministic pre-LLM outbound safety checks.
 	Guard *safety.DeterministicGuard
@@ -41,9 +43,6 @@ type Bot struct {
 
 	// CheckMediaAccess validates whether a target chat is allowed to receive a given media ID.
 	CheckMediaAccess func(targetChatID string, mediaID int64) error
-
-	// CurrentTaskID is set during ProcessTask to enable proper message tagging
-	CurrentTaskID int
 
 	SearchContactsFunc func(query string) string
 }
@@ -82,22 +81,49 @@ func (b *Bot) GetClient() llm.Client {
 	return b.Client
 }
 
+// RegisterSearchContacts registers the search_contacts action with the given lookup function.
+func (b *Bot) RegisterSearchContacts(fn func(query string) string) {
+	if fn == nil {
+		return
+	}
+	b.SearchContactsFunc = fn
+	b.ActionRegistry.Register(&actions.SearchContactsAction{
+		SearchFunc: fn,
+	})
+}
+
+func (b *Bot) promptLanguage() string {
+	if b.LanguageFunc != nil {
+		if lang := strings.TrimSpace(b.LanguageFunc()); lang != "" {
+			return lang
+		}
+	}
+	return "English"
+}
+
+func (b *Bot) getContactsJSON() string {
+	if b.ContactsFunc != nil {
+		return b.ContactsFunc()
+	}
+	return b.Contacts
+}
+
 func (b *Bot) registerActions() {
-	// Behaviors
 	b.ActionRegistry.Register(&actions.EnableBehaviorAction{
 		BehaviorsTemplatesDir: filepath.Join(b.ConfigDir, "modes", "behavior"),
 	})
 	b.ActionRegistry.Register(&actions.DisableBehaviorAction{})
 
-	// Memory Update & Append
+	memMu := &sync.Mutex{}
 	b.ActionRegistry.Register(&actions.MemoryUpdateAction{
 		MemoriesPath: filepath.Join(b.ConfigDir, "memories.txt"),
+		Mu:           memMu,
 	})
 	b.ActionRegistry.Register(&actions.MemoryAppendAction{
 		MemoriesPath: filepath.Join(b.ConfigDir, "memories.txt"),
+		Mu:           memMu,
 	})
 
-	// Response
 	b.ActionRegistry.Register(&actions.ResponseAction{
 		SendFunc:       b.SendFunc,
 		CheckMessage:   b.CheckMessage,
@@ -105,19 +131,16 @@ func (b *Bot) registerActions() {
 		TaskManager:    b.TaskManager,
 	})
 
-	// Message Master
 	b.ActionRegistry.Register(&actions.MessageMasterAction{
 		SendMasterFunc: b.SendMasterFunc,
 	})
 
-	// Create Task
 	b.ActionRegistry.Register(&actions.CreateTaskAction{
 		TaskManager: b.TaskManager,
-		GetContacts: func() string { return b.Contacts },
+		GetContacts: b.getContactsJSON,
 		SendFunc:    b.SendFunc,
 	})
 
-	// Task Management
 	taskActions := []actions.TaskActionType{
 		actions.TaskDelete,
 		actions.TaskConfirm,
@@ -141,37 +164,45 @@ func (b *Bot) registerActions() {
 		})
 	}
 
-	// Send Media
 	b.ActionRegistry.Register(&actions.SendMediaAction{
-		SendMediaFunc: b.SendMediaFunc,
-		ToMaster:      false,
+		SendMediaFunc: func(chatJID string, mediaID int64) {
+			if b.SendMediaFunc != nil {
+				b.SendMediaFunc(chatJID, mediaID)
+			}
+		},
+		ToMaster: false,
 	})
 	b.ActionRegistry.Register(&actions.SendMediaAction{
-		SendMediaFunc: b.SendMediaFunc,
-		ToMaster:      true,
+		SendMediaFunc: func(chatJID string, mediaID int64) {
+			if b.SendMediaFunc != nil {
+				b.SendMediaFunc(chatJID, mediaID)
+			}
+		},
+		ToMaster: true,
 	})
 
-	// Button Response
 	b.ActionRegistry.Register(&actions.ButtonResponseAction{
-		SendButtonResponseFunc: b.SendButtonResponseFunc,
-		TaskManager:            b.TaskManager,
+		SendButtonResponseFunc: func(displayText, buttonID string) {
+			if b.SendButtonResponseFunc != nil {
+				b.SendButtonResponseFunc(displayText, buttonID)
+			}
+		},
+		TaskManager: b.TaskManager,
 	})
 
-	// Search Contacts
 	if b.SearchContactsFunc != nil {
 		b.ActionRegistry.Register(&actions.SearchContactsAction{
 			SearchFunc: b.SearchContactsFunc,
 		})
 	}
 
-	// Custom Actions
 	actionsDir := filepath.Join(b.ConfigDir, "actions")
 	if err := actions.LoadCustomActions(actionsDir, b.ActionRegistry); err != nil {
 		fmt.Printf("Error loading custom actions: %v\n", err)
 	}
 }
 
-// RawAction is used for initial parsing to handle flexible content types
+// RawAction is used for initial parsing to handle flexible content types.
 type RawAction struct {
 	Type    string          `json:"type"`
 	Content json.RawMessage `json:"content"`
@@ -181,13 +212,13 @@ type RawBotResponse struct {
 	Actions []RawAction `json:"actions"`
 }
 
-// Action represents a processed action with string content
+// Action represents a processed action with string content.
 type Action struct {
 	Type    string `json:"type"`
 	Content string `json:"content"`
 }
 
-// BotResponse is the processed response returned to callers
+// BotResponse is the processed response returned to callers.
 type BotResponse struct {
 	Actions []Action `json:"actions"`
 }
@@ -226,7 +257,7 @@ func (b *Bot) CheckAction(ctx context.Context, actionType, targetChatID, propose
 		return false, "failed to load watcher prompt", fmt.Errorf("failed to load watcher prompt: %w", err)
 	}
 
-	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
+	sysPrompt, err := b.PromptManager.LoadSystemPrompt(b.promptLanguage())
 	if err != nil {
 		return false, "failed to load system prompt", fmt.Errorf("failed to load system prompt: %w", err)
 	}
@@ -270,11 +301,31 @@ func (b *Bot) getAvailableActionsJSON(mode string) string {
 	return string(data)
 }
 
+func (b *Bot) getAvailableBehaviors() string {
+	dir := filepath.Join(b.ConfigDir, "modes", "behavior")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+
+	var templates []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".txt") && !strings.HasPrefix(entry.Name(), "__") {
+			templates = append(templates, strings.TrimSuffix(entry.Name(), ".txt"))
+		}
+	}
+	return strings.Join(templates, ", ")
+}
+
 func (b *Bot) executeActionWithPolicy(ctx context.Context, mode string, rawAction RawAction, act actions.Action, actCtx actions.ActionContext) {
 	if !IsActionAllowed(mode, rawAction.Type, act) {
 		fmt.Printf("[Security] Blocked disallowed action '%s' in %s mode\n", rawAction.Type, mode)
-		if b.SendMasterFunc != nil {
-			b.SendMasterFunc(fmt.Sprintf("[Blady][Security] : Blocked disallowed action '%s' in %s mode.", rawAction.Type, mode))
+		sendMaster := actCtx.SendMasterFunc
+		if sendMaster == nil {
+			sendMaster = b.SendMasterFunc
+		}
+		if sendMaster != nil {
+			sendMaster(fmt.Sprintf("[Blady][Security] : Blocked disallowed action '%s' in %s mode.", rawAction.Type, mode))
 		}
 		return
 	}
@@ -292,12 +343,16 @@ func (b *Bot) executeActionWithPolicy(ctx context.Context, mode string, rawActio
 				reason = err.Error()
 			}
 			fmt.Printf("[Watcher] BLOCKED %s: %s (reason: %s)\n", rawAction.Type, summary, reason)
-			if b.SendMasterFunc != nil {
+			sendMaster := actCtx.SendMasterFunc
+			if sendMaster == nil {
+				sendMaster = b.SendMasterFunc
+			}
+			if sendMaster != nil {
 				prefix := "[Blady][Watcher]"
 				if actCtx.Task != nil {
 					prefix = fmt.Sprintf("[Blady][Task %d][Watcher]", actCtx.Task.ID)
 				}
-				b.SendMasterFunc(fmt.Sprintf("%s : Blocked %s: \"%s\". Reason: %s ('LET IT BE' cancels block)", prefix, rawAction.Type, summary, reason))
+				sendMaster(fmt.Sprintf("%s : Blocked %s: \"%s\". Reason: %s ('LET IT BE' cancels block)", prefix, rawAction.Type, summary, reason))
 			}
 			if b.OnWatcherBlock != nil {
 				replayCtx := actCtx
@@ -325,23 +380,22 @@ func summarizeActionPayload(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func (b *Bot) getAvailableBehaviors() string {
-	dir := filepath.Join(b.ConfigDir, "modes", "behavior")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-
-	var templates []string
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".txt") && !strings.HasPrefix(entry.Name(), "__") {
-			templates = append(templates, strings.TrimSuffix(entry.Name(), ".txt"))
-		}
-	}
-	return strings.Join(templates, ", ")
+// executionRequest encapsulates all mode-specific inputs for the unified execution loop.
+type executionRequest struct {
+	Mode               string
+	LogTag             string
+	ChatID             string
+	Message            string
+	ContextMsgs        []string
+	Task               *tasks.Task
+	SendFunc           func(string)
+	SendMasterFunc     func(string)
+	SendToContact      func(string)
+	SendButtonResponse func(displayText, buttonID string)
+	BuildPrompt        func(currentMsg string) (string, error)
 }
 
-func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs []string) (*BotResponse, error) {
+func (b *Bot) execute(ctx context.Context, req executionRequest) (*BotResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -349,20 +403,129 @@ func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs 
 	if client == nil {
 		return nil, fmt.Errorf("LLM client is not configured")
 	}
-	// 1. Load System Prompt
-	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
+
+	sysPrompt, err := b.PromptManager.LoadSystemPrompt(b.promptLanguage())
 	if err != nil {
 		return nil, fmt.Errorf("failed to load system prompt: %w", err)
 	}
 
-	// 2. Load Memories
+	botResp := &BotResponse{}
+	const maxRecursion = 5
+	currentMsg := req.Message
+
+	for recursionDepth := 0; recursionDepth <= maxRecursion; recursionDepth++ {
+		if err := ctx.Err(); err != nil {
+			return botResp, err
+		}
+
+		userPrompt, err := req.BuildPrompt(currentMsg)
+		if err != nil {
+			return nil, err
+		}
+
+		msgs := []llm.Message{
+			{Role: "system", Content: sysPrompt},
+			{Role: "user", Content: userPrompt},
+		}
+
+		respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": req.LogTag})
+		if err != nil {
+			return nil, fmt.Errorf("LLM chat failed: %w", err)
+		}
+
+		content := cleanJSON(respMsg.Content)
+		var rawResp RawBotResponse
+		if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
+			fmt.Printf("Raw response: %s\n", respMsg.Content)
+			return nil, fmt.Errorf("failed to parse bot response json: %w", err)
+		}
+
+		toolOutputs := []string{}
+		sendFn := req.SendFunc
+		if sendFn == nil {
+			sendFn = b.SendFunc
+		}
+		sendMasterFn := req.SendMasterFunc
+		if sendMasterFn == nil {
+			sendMasterFn = b.SendMasterFunc
+		}
+		btnFn := req.SendButtonResponse
+		if btnFn == nil {
+			btnFn = b.SendButtonResponseFunc
+		}
+
+		for i, rawAction := range rawResp.Actions {
+			fmt.Printf("[Bot/%s] Processing action %d: type=%s\n", req.Mode, i+1, rawAction.Type)
+
+			act, ok := b.ActionRegistry.Get(rawAction.Type)
+			if !ok {
+				fmt.Printf("Warning: received unknown action '%s' in %s mode\n", rawAction.Type, req.Mode)
+				continue
+			}
+
+			actCtx := actions.ActionContext{
+				Mode:                   req.Mode,
+				ChatID:                 req.ChatID,
+				Context:                req.ContextMsgs,
+				Task:                   req.Task,
+				BehaviorManager:        b.BehaviorManager,
+				SendFunc:               sendFn,
+				SendToContact:          req.SendToContact,
+				SendMasterFunc:         sendMasterFn,
+				SendButtonResponseFunc: btnFn,
+				SendMediaFunc:          b.SendMediaFunc,
+				CheckMediaAccess:       b.CheckMediaAccess,
+				ToolOutputs:            &toolOutputs,
+			}
+
+			b.executeActionWithPolicy(ctx, req.Mode, rawAction, act, actCtx)
+
+			var contentStr string
+			if rawAction.Content != nil {
+				if err := json.Unmarshal(rawAction.Content, &contentStr); err != nil {
+					contentStr = string(rawAction.Content)
+				}
+			}
+			botResp.Actions = append(botResp.Actions, Action{Type: rawAction.Type, Content: contentStr})
+		}
+
+		if len(toolOutputs) == 0 {
+			break
+		}
+
+		if recursionDepth == maxRecursion {
+			fmt.Printf("Warning: Max recursion depth reached in %s mode\n", req.Mode)
+			break
+		}
+		combinedOutputs := strings.Join(toolOutputs, "\n")
+		currentMsg = fmt.Sprintf("%s\n\n[System: Tool Results]\n%s", currentMsg, combinedOutputs)
+		fmt.Printf("[Bot/%s] Tool outputs received, recursing (depth %d)...\n", req.Mode, recursionDepth+1)
+	}
+
+	return botResp, nil
+}
+
+func (b *Bot) readMemories() (string, error) {
 	memoriesPath := filepath.Join(b.ConfigDir, "memories.txt")
 	memoriesContent, err := os.ReadFile(memoriesPath)
 	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to read memories: %w", err)
+		return "", fmt.Errorf("failed to read memories: %w", err)
+	}
+	return string(memoriesContent), nil
+}
+
+// Process processes a message in the given mode (typically ModeCommand).
+func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs []string) (*BotResponse, error) {
+	return b.ProcessCommand(ctx, mode, msg, contextMsgs, b.SendFunc, b.SendMasterFunc)
+}
+
+// ProcessCommand processes a command-mode message with per-call send overrides.
+func (b *Bot) ProcessCommand(ctx context.Context, mode string, msg string, contextMsgs []string, sendFunc func(string), sendMasterFunc func(string)) (*BotResponse, error) {
+	memories, err := b.readMemories()
+	if err != nil {
+		return nil, err
 	}
 
-	// 3. Load Tasks
 	activeTasks, err := b.TaskManager.LoadActiveTasks()
 	if err != nil {
 		fmt.Printf("Warning: failed to load tasks: %v\n", err)
@@ -370,14 +533,12 @@ func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs 
 	}
 	tasksJSON, err := json.Marshal(activeTasks)
 	if err != nil {
-		fmt.Printf("Warning: failed to marshal tasks: %v\n", err)
 		tasksJSON = []byte("[]")
 	}
 
-	// 4. Load Mode Prompt
 	var activeBehaviorsJSON string
 	var behaviorsList string
-	if mode == "command" {
+	if mode == ModeCommand {
 		behaviorsList = b.getAvailableBehaviors()
 		if b.BehaviorManager != nil {
 			activeBehaviors, err := b.BehaviorManager.GetAllActiveBehaviors()
@@ -389,315 +550,82 @@ func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs 
 	}
 
 	modeData := prompt.ModeData{
-		Memories:         string(memoriesContent),
+		Memories:         memories,
 		Tasks:            string(tasksJSON),
-		Contacts:         b.Contacts,
+		Contacts:         b.getContactsJSON(),
 		Context:          strings.Join(contextMsgs, "\n"),
-		Message:          msg,
 		AvailableActions: b.getAvailableActionsJSON(mode),
 		Behaviors:        behaviorsList,
 		ActiveBehaviors:  activeBehaviorsJSON,
 	}
-	modePrompt, err := b.PromptManager.LoadModePrompt(mode, modeData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load mode prompt: %w", err)
-	}
 
-	msgs := []llm.Message{
-		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: modePrompt},
-	}
-
-	//fmt.Printf("DEBUG: Sending to Ollama:\n--- System Prompt ---\n%s\n--- Mode Prompt ---\n%s\n---------------------\n", sysPrompt, modePrompt)
-
-	// Note: Client uses default options (Temperature 0.13, etc)
-	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "mode-" + mode})
-	if err != nil {
-		return nil, fmt.Errorf("ollama chat failed: %w", err)
-	}
-
-	// 5. Parse Response
-
-	content := respMsg.Content
-	content = cleanJSON(content)
-
-	var rawResp RawBotResponse
-	if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-		fmt.Printf("Raw response: %s\n", respMsg.Content)
-		return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-	}
-
-	// Build the returned BotResponse with processed actions
-	botResp := &BotResponse{}
-
-	// 6. Execute Actions
-	// Loop for tool use recursion
-	maxRecursion := 5
-	recursionDepth := 0
-	currentMsg := msg
-
-	for {
-		// Calculate recursion depth
-		if recursionDepth > maxRecursion {
-			fmt.Println("Warning: Max recursion depth reached in Process")
-			break
-		}
-
-		// Update message in modeData if recursion happened
-		if recursionDepth > 0 {
-			// Update the Mode Prompt with the new combined message
+	return b.execute(ctx, executionRequest{
+		Mode:           mode,
+		LogTag:         "mode-" + mode,
+		Message:        msg,
+		ContextMsgs:    contextMsgs,
+		SendFunc:       sendFunc,
+		SendMasterFunc: sendMasterFunc,
+		BuildPrompt: func(currentMsg string) (string, error) {
 			modeData.Message = currentMsg
-			modePrompt, err = b.PromptManager.LoadModePrompt(mode, modeData)
+			p, err := b.PromptManager.LoadModePrompt(mode, modeData)
 			if err != nil {
-				return nil, fmt.Errorf("failed to reload mode prompt: %w", err)
+				return "", fmt.Errorf("failed to load mode prompt: %w", err)
 			}
-			msgs[1].Content = modePrompt
-
-			// Re-run Chat
-			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "mode-" + mode})
-			if err != nil {
-				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
-			}
-			content = cleanJSON(respMsg.Content)
-			if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-				fmt.Printf("Raw response: %s\n", respMsg.Content)
-				return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-			}
-		}
-
-		toolOutputs := []string{}
-
-		for i, rawAction := range rawResp.Actions {
-			fmt.Printf("[Bot] Processing action %d: type=%s\n", i+1, rawAction.Type)
-
-			act, ok := b.ActionRegistry.Get(rawAction.Type)
-			if !ok {
-				fmt.Printf("Warning: received unknown action '%s'\n", rawAction.Type)
-				continue
-			}
-
-			actCtx := actions.ActionContext{
-				Mode:             mode,
-				Context:          contextMsgs,
-				BehaviorManager:  b.BehaviorManager,
-				SendFunc:         b.SendFunc,
-				SendMasterFunc:   b.SendMasterFunc,
-				SendMediaFunc:    b.SendMediaFunc,
-				CheckMediaAccess: b.CheckMediaAccess,
-				ToolOutputs:      &toolOutputs,
-			}
-
-			b.executeActionWithPolicy(ctx, mode, rawAction, act, actCtx)
-
-			// Parse content to string
-			var contentStr string
-			if rawAction.Content != nil {
-				if err := json.Unmarshal(rawAction.Content, &contentStr); err != nil {
-					contentStr = string(rawAction.Content)
-				}
-			}
-			botResp.Actions = append(botResp.Actions, Action{Type: rawAction.Type, Content: contentStr})
-		}
-
-		// Check if we have tool outputs to feed back
-		if len(toolOutputs) > 0 {
-			recursionDepth++
-			combinedOutputs := strings.Join(toolOutputs, "\n")
-			currentMsg = fmt.Sprintf("%s\n\n[System: Tool Results]\n%s", currentMsg, combinedOutputs)
-			fmt.Printf("[Bot] Tool outputs received, recursing (depth %d)...\n", recursionDepth)
-			continue
-		}
-
-		// No tool outputs, we are done
-		break
-	}
-
-	return botResp, nil
+			return p, nil
+		},
+	})
 }
 
-// ProcessTask processes a message in task mode for a specific task
-// It sets CurrentTask in the mode data and transitions task to running on first response
+// ProcessTask processes a message in task mode for a specific task.
 func (b *Bot) ProcessTask(ctx context.Context, task *tasks.Task, msg string, contextMsgs []string, sendToContact func(string), sendButtonResp func(displayText, buttonID string)) (*BotResponse, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	client := b.GetClient()
-	if client == nil {
-		return nil, fmt.Errorf("LLM client is not configured")
-	}
-	// 1. Load System Prompt
-	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
+	memories, err := b.readMemories()
 	if err != nil {
-		return nil, fmt.Errorf("failed to load system prompt: %w", err)
+		return nil, err
 	}
 
-	// 2. Load Memories
-	memoriesPath := filepath.Join(b.ConfigDir, "memories.txt")
-	memoriesContent, err := os.ReadFile(memoriesPath)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to read memories: %w", err)
-	}
-
-	// 3. Marshal current task for template (no other tasks needed in task mode)
 	currentTaskJSON, err := json.MarshalIndent(task, "", "  ")
 	if err != nil {
-		fmt.Printf("Warning: failed to marshal current task: %v\n", err)
 		currentTaskJSON = []byte("{}")
 	}
 
-	// 5. Load Mode Prompt (task mode)
-	// Send empty tasks and contacts to focus on current task
 	modeData := prompt.ModeData{
-		Memories:         string(memoriesContent),
-		Tasks:            "[]", // Empty to focus on current task
-		Contacts:         "[]", // Empty to focus on conversation
+		Memories:         memories,
+		Tasks:            "[]",
+		Contacts:         "[]",
 		Context:          strings.Join(contextMsgs, "\n"),
-		Message:          msg,
 		CurrentTask:      string(currentTaskJSON),
-		AvailableActions: b.getAvailableActionsJSON("task"),
-		Behaviors:        "",
+		AvailableActions: b.getAvailableActionsJSON(ModeTask),
 		ActiveBehaviors:  "[]",
 	}
-	modePrompt, err := b.PromptManager.LoadModePrompt("task", modeData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load task mode prompt: %w", err)
-	}
 
-	msgs := []llm.Message{
-		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: modePrompt},
-	}
-
-	//fmt.Printf("DEBUG: Sending to Ollama (Task Mode):\n--- System Prompt ---\n%s\n--- Mode Prompt ---\n%s\n---------------------\n", sysPrompt, modePrompt)
-
-	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "task"})
-	if err != nil {
-		return nil, fmt.Errorf("ollama chat failed: %w", err)
-	}
-
-	// 6. Parse Response
-
-	content := respMsg.Content
-	content = cleanJSON(content)
-
-	var rawResp RawBotResponse
-	if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-		fmt.Printf("Raw response: %s\n", respMsg.Content)
-		return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-	}
-
-	botResp := &BotResponse{}
-
-	// 7. Execute Actions
-	// Loop for tool use recursion
-	maxRecursion := 5
-	recursionDepth := 0
-	currentMsg := msg
-
-	for {
-		// Calculate recursion depth
-		if recursionDepth > maxRecursion {
-			fmt.Println("Warning: Max recursion depth reached in ProcessTask")
-			break
-		}
-
-		// Update message in modeData if recursion happened
-		if recursionDepth > 0 {
+	return b.execute(ctx, executionRequest{
+		Mode:               ModeTask,
+		LogTag:             "task",
+		ChatID:             task.ChatID,
+		Message:            msg,
+		ContextMsgs:        contextMsgs,
+		Task:               task,
+		SendToContact:      sendToContact,
+		SendButtonResponse: sendButtonResp,
+		BuildPrompt: func(currentMsg string) (string, error) {
 			modeData.Message = currentMsg
-			modePrompt, err = b.PromptManager.LoadModePrompt("task", modeData)
+			p, err := b.PromptManager.LoadModePrompt(ModeTask, modeData)
 			if err != nil {
-				return nil, fmt.Errorf("failed to reload task mode prompt: %w", err)
+				return "", fmt.Errorf("failed to load task mode prompt: %w", err)
 			}
-			msgs[1].Content = modePrompt
-
-			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "task"})
-			if err != nil {
-				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
-			}
-			content = cleanJSON(respMsg.Content)
-			if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-				fmt.Printf("Raw response: %s\n", respMsg.Content)
-				return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-			}
-		}
-
-		toolOutputs := []string{}
-
-		for i, rawAction := range rawResp.Actions {
-			fmt.Printf("[Bot/Task] Processing action %d: type=%s\n", i+1, rawAction.Type)
-
-			act, ok := b.ActionRegistry.Get(rawAction.Type)
-			if !ok {
-				fmt.Printf("Warning: received unknown action '%s' in task mode\n", rawAction.Type)
-				continue
-			}
-
-			btnFn := sendButtonResp
-			if btnFn == nil {
-				btnFn = b.SendButtonResponseFunc
-			}
-			actCtx := actions.ActionContext{
-				Mode:                   ModeTask,
-				ChatID:                 task.ChatID,
-				Context:                contextMsgs,
-				Task:                   task,
-				BehaviorManager:        b.BehaviorManager,
-				SendToContact:          sendToContact,
-				SendMasterFunc:         b.SendMasterFunc,
-				SendButtonResponseFunc: btnFn,
-				SendMediaFunc:          b.SendMediaFunc,
-				CheckMediaAccess:       b.CheckMediaAccess,
-				ToolOutputs:            &toolOutputs,
-			}
-
-			b.executeActionWithPolicy(ctx, ModeTask, rawAction, act, actCtx)
-
-			var contentStr string
-			if rawAction.Content != nil {
-				if err := json.Unmarshal(rawAction.Content, &contentStr); err != nil {
-					contentStr = string(rawAction.Content)
-				}
-			}
-			botResp.Actions = append(botResp.Actions, Action{Type: rawAction.Type, Content: contentStr})
-		}
-
-		if len(toolOutputs) > 0 {
-			recursionDepth++
-			combinedOutputs := strings.Join(toolOutputs, "\n")
-			currentMsg = fmt.Sprintf("%s\n\n[System: Tool Results]\n%s", currentMsg, combinedOutputs)
-			fmt.Printf("[Bot/Task] Tool outputs received, recursing (depth %d)...\n", recursionDepth)
-			continue
-		}
-
-		break
-	}
-
-	return botResp, nil
+			return p, nil
+		},
+	})
 }
 
-// ProcessBehaviors processes a message with active behaviors enabled
+// ProcessBehaviors processes a message with active behaviors enabled.
 func (b *Bot) ProcessBehaviors(ctx context.Context, activeBehaviors []behaviors.Behavior, chatID string, msg string, contextMsgs []string, sendToContact func(string)) (*BotResponse, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	client := b.GetClient()
-	if client == nil {
-		return nil, fmt.Errorf("LLM client is not configured")
-	}
-	// 1. Load System Prompt
-	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
+	memories, err := b.readMemories()
 	if err != nil {
-		return nil, fmt.Errorf("failed to load system prompt: %w", err)
+		return nil, err
 	}
 
-	// 2. Load Memories
-	memoriesPath := filepath.Join(b.ConfigDir, "memories.txt")
-	memoriesContent, err := os.ReadFile(memoriesPath)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to read memories: %w", err)
-	}
-
-	// 3. Prepare Behaviors Content
 	var behaviorsContent strings.Builder
 	for _, behavior := range activeBehaviors {
 		if err := safety.ValidateBehaviorName(behavior.Name); err != nil {
@@ -715,138 +643,45 @@ func (b *Bot) ProcessBehaviors(ctx context.Context, activeBehaviors []behaviors.
 		behaviorsContent.WriteString("\n-------------------------------------\n")
 	}
 
-	// 4. Load Behavior Prompt
 	behaviorData := prompt.BehaviorData{
 		ModeData: prompt.ModeData{
-			Memories:         string(memoriesContent),
+			Memories:         memories,
 			Tasks:            "[]",
 			Contacts:         "[]",
 			Context:          strings.Join(contextMsgs, "\n"),
-			Message:          msg,
-			AvailableActions: b.getAvailableActionsJSON("behavior"),
-			Behaviors:        "",
+			AvailableActions: b.getAvailableActionsJSON(ModeBehavior),
 			ActiveBehaviors:  "[]",
 		},
 		EnabledBehaviors: behaviorsContent.String(),
 	}
 
-	behaviorPrompt, err := b.PromptManager.LoadBehaviorPrompt(behaviorData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load behavior prompt: %w", err)
-	}
-
-	msgs := []llm.Message{
-		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: behaviorPrompt},
-	}
-
-	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "behavior"})
-	if err != nil {
-		return nil, fmt.Errorf("ollama chat failed: %w", err)
-	}
-
-	// 5. Parse Response
-	content := respMsg.Content
-	content = cleanJSON(content)
-
-	var rawResp RawBotResponse
-	if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-		fmt.Printf("Raw response: %s\n", respMsg.Content)
-		// Don't fail hard on JSON parse if it's just chatter, but behaviors should return actions usually.
-		// If fails, maybe the LLM just talked?
-		// We'll treat it as error for now to match other modes.
-		return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-	}
-
-	botResp := &BotResponse{}
-
-	// 6. Execute Actions (with recursion support similar to tasks)
-	maxRecursion := 5
-	recursionDepth := 0
-	currentMsg := msg
-
-	for {
-		if recursionDepth > maxRecursion {
-			break
-		}
-
-		if recursionDepth > 0 {
+	return b.execute(ctx, executionRequest{
+		Mode:          ModeBehavior,
+		LogTag:        "behavior",
+		ChatID:        chatID,
+		Message:       msg,
+		ContextMsgs:   contextMsgs,
+		SendToContact: sendToContact,
+		BuildPrompt: func(currentMsg string) (string, error) {
 			behaviorData.Message = currentMsg
-			behaviorPrompt, err = b.PromptManager.LoadBehaviorPrompt(behaviorData)
+			p, err := b.PromptManager.LoadBehaviorPrompt(behaviorData)
 			if err != nil {
-				return nil, fmt.Errorf("failed to reload behavior prompt: %w", err)
+				return "", fmt.Errorf("failed to load behavior prompt: %w", err)
 			}
-			msgs[1].Content = behaviorPrompt
-
-			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "behavior"})
-			if err != nil {
-				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
-			}
-			content = cleanJSON(respMsg.Content)
-			if err := json.Unmarshal([]byte(content), &rawResp); err != nil {
-				return nil, fmt.Errorf("failed to parse bot response json: %w", err)
-			}
-		}
-
-		toolOutputs := []string{}
-
-		for i, rawAction := range rawResp.Actions {
-			fmt.Printf("[Bot/Behavior] Processing action %d: type=%s\n", i+1, rawAction.Type)
-
-			act, ok := b.ActionRegistry.Get(rawAction.Type)
-			if !ok {
-				fmt.Printf("Warning: received unknown action '%s' in behavior mode\n", rawAction.Type)
-				continue
-			}
-
-			// Note: Task is nil for behaviors
-			actCtx := actions.ActionContext{
-				Mode:                   ModeBehavior,
-				ChatID:                 chatID,
-				Context:                contextMsgs,
-				BehaviorManager:        b.BehaviorManager,
-				SendToContact:          sendToContact,
-				SendMasterFunc:         b.SendMasterFunc,
-				SendButtonResponseFunc: b.SendButtonResponseFunc,
-				SendMediaFunc:          b.SendMediaFunc,
-				CheckMediaAccess:       b.CheckMediaAccess,
-				ToolOutputs:            &toolOutputs,
-			}
-
-			b.executeActionWithPolicy(ctx, ModeBehavior, rawAction, act, actCtx)
-
-			var contentStr string
-			if rawAction.Content != nil {
-				if err := json.Unmarshal(rawAction.Content, &contentStr); err != nil {
-					contentStr = string(rawAction.Content)
-				}
-			}
-			botResp.Actions = append(botResp.Actions, Action{Type: rawAction.Type, Content: contentStr})
-		}
-
-		if len(toolOutputs) > 0 {
-			recursionDepth++
-			combinedOutputs := strings.Join(toolOutputs, "\n")
-			currentMsg = fmt.Sprintf("%s\n\n[System: Tool Results]\n%s", currentMsg, combinedOutputs)
-			continue
-		}
-		break
-	}
-
-	return botResp, nil
+			return p, nil
+		},
+	})
 }
+
 func cleanJSON(content string) string {
 	content = strings.TrimSpace(content)
-	// Find the start of the JSON object
 	start := strings.Index(content, "{")
-	// Find the end of the JSON object
 	end := strings.LastIndex(content, "}")
 
 	if start != -1 && end != -1 && end > start {
 		return content[start : end+1]
 	}
 
-	// Fallback to previous logic if braces not found (unlikely for valid JSON)
 	if strings.HasPrefix(content, "```json") {
 		content = strings.TrimPrefix(content, "```json")
 		content = strings.TrimSuffix(content, "```")
