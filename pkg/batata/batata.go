@@ -94,6 +94,20 @@ func (k *Kernel) Save() error {
 	return safety.WriteFileAtomic(k.ConfigPath, data, 0600)
 }
 
+// GetState returns the current Batata state safely.
+func (k *Kernel) GetState() State {
+	k.StateMu.Lock()
+	defer k.StateMu.Unlock()
+	return k.State
+}
+
+// GetConfig returns a snapshot of the current Batata config safely.
+func (k *Kernel) GetConfig() Config {
+	k.StateMu.Lock()
+	defer k.StateMu.Unlock()
+	return k.Config
+}
+
 func (k *Kernel) StartSetup(sendFunc func(string)) {
 	k.StateMu.Lock()
 	defer k.StateMu.Unlock()
@@ -212,7 +226,7 @@ func (k *Kernel) HandleMessage(msgText string, senderJID, chatJID types.JID, sen
 				sendFunc(msg(k.s(func(s Strings) string { return s.CerebrasModel })))
 				return true
 			}
-			k.finishConfig(sendFunc)
+			k.askTranscriptionConfig(sendFunc)
 		}
 		return true
 

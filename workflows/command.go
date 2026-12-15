@@ -27,7 +27,7 @@ func (s *BotProcessStep) Execute(ctx context.Context, input interface{}) (interf
 		return nil, fmt.Errorf("expected string input")
 	}
 
-	response, err := s.Bot.Process(s.Mode, msg, s.ContextMsgs)
+	response, err := s.Bot.Process(ctx, s.Mode, msg, s.ContextMsgs)
 	if err != nil {
 		return nil, fmt.Errorf("bot process failed: %w", err)
 	}

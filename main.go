@@ -117,27 +117,19 @@ func eventHandler(evt interface{}) {
 			msgText := ""
 			if v.Message != nil {
 				if v.Message.ExtendedTextMessage != nil {
-					msgText = *v.Message.ExtendedTextMessage.Text
+					msgText = v.Message.ExtendedTextMessage.GetText()
 				} else if v.Message.Conversation != nil {
-					msgText = *v.Message.Conversation
+					msgText = v.Message.GetConversation()
 				} else if v.Message.ButtonsMessage != nil {
 					// Handle buttons message - extract content text and button options with JSON IDs
 					bm := v.Message.ButtonsMessage
-					if bm.ContentText != nil {
-						msgText = *bm.ContentText
-					}
+					msgText = bm.GetContentText()
 					// Append button options with both display text and button ID JSON
 					if len(bm.Buttons) > 0 {
 						msgText += "\n\n[Opciones de respuesta - responder con el buttonID JSON]:"
 						for _, btn := range bm.Buttons {
-							displayText := ""
-							buttonID := ""
-							if btn.ButtonText != nil && btn.ButtonText.DisplayText != nil {
-								displayText = *btn.ButtonText.DisplayText
-							}
-							if btn.ButtonID != nil {
-								buttonID = *btn.ButtonID
-							}
+							displayText := btn.GetButtonText().GetDisplayText()
+							buttonID := btn.GetButtonID()
 							msgText += fmt.Sprintf("\n- \"%s\" -> buttonID: %s", displayText, buttonID)
 						}
 					}
@@ -154,22 +146,14 @@ func eventHandler(evt interface{}) {
 				} else if v.Message.ListMessage != nil {
 					// Handle list message (dropdown options)
 					lm := v.Message.ListMessage
-					if lm.Description != nil {
-						msgText = *lm.Description
-					}
+					msgText = lm.GetDescription()
 					// Extract list sections and rows
 					if len(lm.Sections) > 0 {
 						msgText += "\n\n[Opciones de lista - responder con el rowID JSON]:"
 						for _, section := range lm.Sections {
 							for _, row := range section.Rows {
-								title := ""
-								rowID := ""
-								if row.Title != nil {
-									title = *row.Title
-								}
-								if row.RowID != nil {
-									rowID = *row.RowID
-								}
+								title := row.GetTitle()
+								rowID := row.GetRowID()
 								msgText += fmt.Sprintf("\n- \"%s\" -> rowID: %s", title, rowID)
 							}
 						}
@@ -188,7 +172,7 @@ func eventHandler(evt interface{}) {
 			}
 
 			// Media Handling
-			isSelfChat := v.Info.IsFromMe && v.Info.Chat.User == v.Info.Sender.User
+			isSelfChat := v.Info.IsFromMe && !v.Info.IsGroup && v.Info.Chat.User == v.Info.Sender.User
 			var activeTask *tasks.Task
 
 			if v.Message != nil {
@@ -252,7 +236,8 @@ func eventHandler(evt interface{}) {
 								mediaRef := fmt.Sprintf("[Media: %s ID: %d]", mtype, mediaID)
 
 								// Audio Transcription Integration
-								if mtype == "audio" && batataKernel.Config.TranscriptionServer != "" {
+								cfg := batataKernel.GetConfig()
+								if mtype == "audio" && cfg.TranscriptionServer != "" {
 									fmt.Println("Start transcription...")
 									if isSelfChat && whatsAppClient != nil && whatsAppClient.Store.ID != nil {
 										whatsapp.SendWithStealth(context.Background(), whatsAppClient, whatsAppClient.Store.ID.ToNonAD(), &waProto.Message{
@@ -260,7 +245,7 @@ func eventHandler(evt interface{}) {
 										})
 									}
 
-									transcript, err := transcription.Transcribe(batataKernel.Config.TranscriptionServer, batataKernel.Config.TranscriptionServerKey, batataKernel.Config.TranscriptionModel, data, fmt.Sprintf("%d.%s", mediaID, ext))
+									transcript, err := transcription.Transcribe(cfg.TranscriptionServer, cfg.TranscriptionServerKey, cfg.TranscriptionModel, data, fmt.Sprintf("%d.%s", mediaID, ext))
 									if err != nil {
 										fmt.Printf("Transcription failed: %v\n", err)
 										mediaRef += "\n[Transcription Failed]"
@@ -381,7 +366,7 @@ func eventHandler(evt interface{}) {
 						// We can re-init LLM client here if needed?
 						// It's safer to re-init on demand or check a "Dirty" flag.
 						// For simplicity, we'll re-init LLM client if Batata is IDLE after handling (meaning it exited a menu).
-						if batataKernel.State == batata.StateIdle {
+						if batataKernel.GetState() == batata.StateIdle {
 							reinitLLM(v.Info.Chat)
 						}
 						return
@@ -535,7 +520,7 @@ func eventHandler(evt interface{}) {
 							}
 
 							// Process
-							_, err = taskBot.ProcessBehaviors(behaviors, latestText, contextMsgs, sendToContact)
+							_, err = taskBot.ProcessBehaviors(context.Background(), behaviors, cJID, latestText, contextMsgs, sendToContact)
 							if err != nil {
 								fmt.Printf("Behavior processing failed: %v\n", err)
 							}
@@ -657,7 +642,7 @@ func eventHandler(evt interface{}) {
 
 							// Setup button response for this execution
 							chatJIDForContext := v.Info.Chat.String()
-							taskBot.SendButtonResponseFunc = func(displayText, buttonID string) {
+							sendButtonResp := func(displayText, buttonID string) {
 								if whatsAppClient != nil {
 									if buttonID == "" {
 										if rd, rb, found := buttonManager.Resolve(chatJIDForContext, displayText); found {
@@ -676,7 +661,7 @@ func eventHandler(evt interface{}) {
 							}
 
 							// Process
-							_, err = taskBot.ProcessTask(currentTask, combinedMsg, []string{}, sendToContact)
+							_, err = taskBot.ProcessTask(context.Background(), currentTask, combinedMsg, []string{}, sendToContact, sendButtonResp)
 							if err != nil {
 								fmt.Printf("Task processing failed: %v\n", err)
 							}
@@ -755,9 +740,9 @@ func eventHandler(evt interface{}) {
 					text := ""
 					if waMsg != nil {
 						if waMsg.ExtendedTextMessage != nil {
-							text = *waMsg.ExtendedTextMessage.Text
+							text = waMsg.ExtendedTextMessage.GetText()
 						} else if waMsg.Conversation != nil {
-							text = *waMsg.Conversation
+							text = waMsg.GetConversation()
 						}
 					}
 
@@ -901,8 +886,7 @@ func main() {
 
 		// Process task with empty message (initial prompt)
 		go func() {
-			taskBot.SendButtonResponseFunc = sendButtonResponse
-			_, err := taskBot.ProcessTask(task, "", contextMsgs, sendToContact)
+			_, err := taskBot.ProcessTask(context.Background(), task, "", contextMsgs, sendToContact, sendButtonResponse)
 			if err != nil {
 				fmt.Printf("Task initial processing failed: %v\n", err)
 			}
@@ -988,8 +972,7 @@ func main() {
 			fmt.Printf("Task %d: Resumed with %d new messages and trigger marker.\n", tID, len(newMsgs))
 
 			// Process
-			taskBot.SendButtonResponseFunc = sendButtonResponse
-			_, err = taskBot.ProcessTask(currentTask, combinedMsg, []string{}, sendToContact)
+			_, err = taskBot.ProcessTask(context.Background(), currentTask, combinedMsg, []string{}, sendToContact, sendButtonResponse)
 			if err != nil {
 				fmt.Printf("Task resumption processing failed: %v\n", err)
 			}
@@ -1090,7 +1073,9 @@ func main() {
 
 	<-c
 
+	convManager.CancelAll()
 	client.Disconnect()
+	_ = historyStore.Close()
 }
 
 func startScheduledTasksTicker() {
@@ -1276,8 +1261,14 @@ func searchContacts(query string) string {
 }
 
 func reinitLLM(notifyJID types.JID) {
-	cfg := batataKernel.Config
+	cfg := batataKernel.GetConfig()
 	fmt.Printf("Re-initializing LLM. Provider: %s\n", cfg.BrainProvider)
+
+	// Register configured secrets with LLM logger and safety guard
+	llm.SetRedactedSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+	if taskBot != nil && taskBot.Guard != nil {
+		taskBot.Guard.SetSecrets(cfg.CerebrasKey, cfg.TranscriptionServerKey)
+	}
 
 	var providerName, modelName string
 
@@ -1356,7 +1347,7 @@ func reinitLLM(notifyJID types.JID) {
 
 	// Update TaskBot if it exists
 	if taskBot != nil {
-		taskBot.Client = llmClient
+		taskBot.SetClient(llmClient)
 	}
 
 	// Notify if JID is provided and provider is not "none"

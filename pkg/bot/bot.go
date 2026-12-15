@@ -1,11 +1,13 @@
 package bot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"whatsabladerunner/pkg/behaviors"
 	"whatsabladerunner/pkg/bot/actions"
 	"whatsabladerunner/pkg/llm"
@@ -15,6 +17,7 @@ import (
 )
 
 type Bot struct {
+	clientMu        sync.RWMutex
 	Client          llm.Client
 	PromptManager   *prompt.PromptManager
 	TaskManager     *tasks.TaskManager
@@ -63,6 +66,20 @@ func NewBot(client llm.Client, configDir string, sendFunc func(string), sendMast
 
 	b.registerActions()
 	return b
+}
+
+// SetClient safely replaces the active LLM client.
+func (b *Bot) SetClient(c llm.Client) {
+	b.clientMu.Lock()
+	defer b.clientMu.Unlock()
+	b.Client = c
+}
+
+// GetClient safely retrieves the active LLM client.
+func (b *Bot) GetClient() llm.Client {
+	b.clientMu.RLock()
+	defer b.clientMu.RUnlock()
+	return b.Client
 }
 
 func (b *Bot) registerActions() {
@@ -180,24 +197,28 @@ type WatcherResponse struct {
 	Reason string `json:"reason"`
 }
 
-func (b *Bot) CheckMessage(proposedMsg string, context []string) (bool, string, error) {
-	return b.CheckAction("response", "", proposedMsg, context)
+func (b *Bot) CheckMessage(proposedMsg string, contextMsgs []string) (bool, string, error) {
+	return b.CheckAction(context.Background(), "response", "", proposedMsg, contextMsgs)
 }
 
-func (b *Bot) CheckAction(actionType, targetChatID, proposedSummary string, context []string) (bool, string, error) {
+func (b *Bot) CheckAction(ctx context.Context, actionType, targetChatID, proposedSummary string, contextMsgs []string) (bool, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if b.Guard != nil {
 		if allowed, reason := b.Guard.CheckOutbound(targetChatID, actionType, proposedSummary); !allowed {
 			return false, reason, nil
 		}
 	}
 
-	if b.Client == nil {
+	client := b.GetClient()
+	if client == nil {
 		return false, "LLM client not configured", fmt.Errorf("LLM client not configured")
 	}
 
 	watcherData := prompt.WatcherData{
 		ProposedMessage: fmt.Sprintf("[Action: %s]\n%s", actionType, proposedSummary),
-		Context:         strings.Join(context, "\n"),
+		Context:         strings.Join(contextMsgs, "\n"),
 	}
 
 	watcherPrompt, err := b.PromptManager.LoadWatcherPrompt(watcherData)
@@ -215,7 +236,7 @@ func (b *Bot) CheckAction(actionType, targetChatID, proposedSummary string, cont
 		{Role: "user", Content: watcherPrompt},
 	}
 
-	respMsg, err := b.Client.Chat(msgs, map[string]interface{}{"log_tag": "watcher"})
+	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "watcher"})
 	if err != nil {
 		return false, "watcher LLM call failed", fmt.Errorf("watcher chat failed: %w", err)
 	}
@@ -249,7 +270,7 @@ func (b *Bot) getAvailableActionsJSON(mode string) string {
 	return string(data)
 }
 
-func (b *Bot) executeActionWithPolicy(mode string, rawAction RawAction, act actions.Action, actCtx actions.ActionContext) {
+func (b *Bot) executeActionWithPolicy(ctx context.Context, mode string, rawAction RawAction, act actions.Action, actCtx actions.ActionContext) {
 	if !IsActionAllowed(mode, rawAction.Type, act) {
 		fmt.Printf("[Security] Blocked disallowed action '%s' in %s mode\n", rawAction.Type, mode)
 		if b.SendMasterFunc != nil {
@@ -265,7 +286,7 @@ func (b *Bot) executeActionWithPolicy(mode string, rawAction RawAction, act acti
 			targetChat = actCtx.Task.ChatID
 		}
 
-		proceed, reason, err := b.CheckAction(rawAction.Type, targetChat, summary, actCtx.Context)
+		proceed, reason, err := b.CheckAction(ctx, rawAction.Type, targetChat, summary, actCtx.Context)
 		if err != nil || !proceed {
 			if reason == "" && err != nil {
 				reason = err.Error()
@@ -320,7 +341,14 @@ func (b *Bot) getAvailableBehaviors() string {
 	return strings.Join(templates, ", ")
 }
 
-func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, error) {
+func (b *Bot) Process(ctx context.Context, mode string, msg string, contextMsgs []string) (*BotResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := b.GetClient()
+	if client == nil {
+		return nil, fmt.Errorf("LLM client is not configured")
+	}
 	// 1. Load System Prompt
 	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
 	if err != nil {
@@ -364,7 +392,7 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 		Memories:         string(memoriesContent),
 		Tasks:            string(tasksJSON),
 		Contacts:         b.Contacts,
-		Context:          strings.Join(context, "\n"),
+		Context:          strings.Join(contextMsgs, "\n"),
 		Message:          msg,
 		AvailableActions: b.getAvailableActionsJSON(mode),
 		Behaviors:        behaviorsList,
@@ -383,7 +411,7 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 	//fmt.Printf("DEBUG: Sending to Ollama:\n--- System Prompt ---\n%s\n--- Mode Prompt ---\n%s\n---------------------\n", sysPrompt, modePrompt)
 
 	// Note: Client uses default options (Temperature 0.13, etc)
-	respMsg, err := b.Client.Chat(msgs, map[string]interface{}{"log_tag": "mode-" + mode})
+	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "mode-" + mode})
 	if err != nil {
 		return nil, fmt.Errorf("ollama chat failed: %w", err)
 	}
@@ -426,7 +454,7 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 			msgs[1].Content = modePrompt
 
 			// Re-run Chat
-			respMsg, err = b.Client.Chat(msgs, map[string]interface{}{"log_tag": "mode-" + mode})
+			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "mode-" + mode})
 			if err != nil {
 				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
 			}
@@ -448,9 +476,9 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 				continue
 			}
 
-			ctx := actions.ActionContext{
+			actCtx := actions.ActionContext{
 				Mode:             mode,
-				Context:          context,
+				Context:          contextMsgs,
 				BehaviorManager:  b.BehaviorManager,
 				SendFunc:         b.SendFunc,
 				SendMasterFunc:   b.SendMasterFunc,
@@ -459,7 +487,7 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 				ToolOutputs:      &toolOutputs,
 			}
 
-			b.executeActionWithPolicy(mode, rawAction, act, ctx)
+			b.executeActionWithPolicy(ctx, mode, rawAction, act, actCtx)
 
 			// Parse content to string
 			var contentStr string
@@ -489,7 +517,14 @@ func (b *Bot) Process(mode string, msg string, context []string) (*BotResponse, 
 
 // ProcessTask processes a message in task mode for a specific task
 // It sets CurrentTask in the mode data and transitions task to running on first response
-func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendToContact func(string)) (*BotResponse, error) {
+func (b *Bot) ProcessTask(ctx context.Context, task *tasks.Task, msg string, contextMsgs []string, sendToContact func(string), sendButtonResp func(displayText, buttonID string)) (*BotResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := b.GetClient()
+	if client == nil {
+		return nil, fmt.Errorf("LLM client is not configured")
+	}
 	// 1. Load System Prompt
 	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
 	if err != nil {
@@ -516,7 +551,7 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 		Memories:         string(memoriesContent),
 		Tasks:            "[]", // Empty to focus on current task
 		Contacts:         "[]", // Empty to focus on conversation
-		Context:          strings.Join(context, "\n"),
+		Context:          strings.Join(contextMsgs, "\n"),
 		Message:          msg,
 		CurrentTask:      string(currentTaskJSON),
 		AvailableActions: b.getAvailableActionsJSON("task"),
@@ -535,7 +570,7 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 
 	//fmt.Printf("DEBUG: Sending to Ollama (Task Mode):\n--- System Prompt ---\n%s\n--- Mode Prompt ---\n%s\n---------------------\n", sysPrompt, modePrompt)
 
-	respMsg, err := b.Client.Chat(msgs, map[string]interface{}{"log_tag": "task"})
+	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "task"})
 	if err != nil {
 		return nil, fmt.Errorf("ollama chat failed: %w", err)
 	}
@@ -575,7 +610,7 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 			}
 			msgs[1].Content = modePrompt
 
-			respMsg, err = b.Client.Chat(msgs, map[string]interface{}{"log_tag": "task"})
+			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "task"})
 			if err != nil {
 				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
 			}
@@ -597,21 +632,25 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 				continue
 			}
 
-			ctx := actions.ActionContext{
+			btnFn := sendButtonResp
+			if btnFn == nil {
+				btnFn = b.SendButtonResponseFunc
+			}
+			actCtx := actions.ActionContext{
 				Mode:                   ModeTask,
 				ChatID:                 task.ChatID,
-				Context:                context,
+				Context:                contextMsgs,
 				Task:                   task,
 				BehaviorManager:        b.BehaviorManager,
 				SendToContact:          sendToContact,
 				SendMasterFunc:         b.SendMasterFunc,
-				SendButtonResponseFunc: b.SendButtonResponseFunc,
+				SendButtonResponseFunc: btnFn,
 				SendMediaFunc:          b.SendMediaFunc,
 				CheckMediaAccess:       b.CheckMediaAccess,
 				ToolOutputs:            &toolOutputs,
 			}
 
-			b.executeActionWithPolicy(ModeTask, rawAction, act, ctx)
+			b.executeActionWithPolicy(ctx, ModeTask, rawAction, act, actCtx)
 
 			var contentStr string
 			if rawAction.Content != nil {
@@ -637,7 +676,14 @@ func (b *Bot) ProcessTask(task *tasks.Task, msg string, context []string, sendTo
 }
 
 // ProcessBehaviors processes a message with active behaviors enabled
-func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string, context []string, sendToContact func(string)) (*BotResponse, error) {
+func (b *Bot) ProcessBehaviors(ctx context.Context, activeBehaviors []behaviors.Behavior, chatID string, msg string, contextMsgs []string, sendToContact func(string)) (*BotResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := b.GetClient()
+	if client == nil {
+		return nil, fmt.Errorf("LLM client is not configured")
+	}
 	// 1. Load System Prompt
 	sysPrompt, err := b.PromptManager.LoadSystemPrompt("Spanish")
 	if err != nil {
@@ -675,7 +721,7 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 			Memories:         string(memoriesContent),
 			Tasks:            "[]",
 			Contacts:         "[]",
-			Context:          strings.Join(context, "\n"),
+			Context:          strings.Join(contextMsgs, "\n"),
 			Message:          msg,
 			AvailableActions: b.getAvailableActionsJSON("behavior"),
 			Behaviors:        "",
@@ -694,7 +740,7 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 		{Role: "user", Content: behaviorPrompt},
 	}
 
-	respMsg, err := b.Client.Chat(msgs, map[string]interface{}{"log_tag": "behavior"})
+	respMsg, err := client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "behavior"})
 	if err != nil {
 		return nil, fmt.Errorf("ollama chat failed: %w", err)
 	}
@@ -732,7 +778,7 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 			}
 			msgs[1].Content = behaviorPrompt
 
-			respMsg, err = b.Client.Chat(msgs, map[string]interface{}{"log_tag": "behavior"})
+			respMsg, err = client.Chat(ctx, msgs, map[string]interface{}{"log_tag": "behavior"})
 			if err != nil {
 				return nil, fmt.Errorf("ollama chat failed in recursion: %w", err)
 			}
@@ -754,9 +800,10 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 			}
 
 			// Note: Task is nil for behaviors
-			ctx := actions.ActionContext{
+			actCtx := actions.ActionContext{
 				Mode:                   ModeBehavior,
-				Context:                context,
+				ChatID:                 chatID,
+				Context:                contextMsgs,
 				BehaviorManager:        b.BehaviorManager,
 				SendToContact:          sendToContact,
 				SendMasterFunc:         b.SendMasterFunc,
@@ -766,7 +813,7 @@ func (b *Bot) ProcessBehaviors(activeBehaviors []behaviors.Behavior, msg string,
 				ToolOutputs:            &toolOutputs,
 			}
 
-			b.executeActionWithPolicy(ModeBehavior, rawAction, act, ctx)
+			b.executeActionWithPolicy(ctx, ModeBehavior, rawAction, act, actCtx)
 
 			var contentStr string
 			if rawAction.Content != nil {

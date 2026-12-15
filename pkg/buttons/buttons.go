@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -26,6 +27,7 @@ type ButtonsContext struct {
 }
 
 type Manager struct {
+	mu           sync.RWMutex
 	lastMessages map[string]*ButtonsContext
 }
 
@@ -36,6 +38,8 @@ func NewManager() *Manager {
 }
 
 func (m *Manager) Store(chatJID string, ctx *ButtonsContext) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.lastMessages == nil {
 		m.lastMessages = make(map[string]*ButtonsContext)
 	}
@@ -43,6 +47,8 @@ func (m *Manager) Store(chatJID string, ctx *ButtonsContext) {
 }
 
 func (m *Manager) Get(chatJID string) *ButtonsContext {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.lastMessages == nil {
 		return nil
 	}
@@ -56,19 +62,17 @@ func (m *Manager) Resolve(chatJID string, text string) (resolvedDisplayText, res
 	}
 	if btnCtx.Message.ButtonsMessage != nil {
 		for _, btn := range btnCtx.Message.ButtonsMessage.Buttons {
-			if btn.ButtonText != nil && btn.ButtonText.DisplayText != nil {
-				if strings.EqualFold(strings.TrimSpace(*btn.ButtonText.DisplayText), strings.TrimSpace(text)) {
-					return *btn.ButtonText.DisplayText, *btn.ButtonID, true
-				}
+			displayText := btn.GetButtonText().GetDisplayText()
+			if displayText != "" && strings.EqualFold(strings.TrimSpace(displayText), strings.TrimSpace(text)) {
+				return displayText, btn.GetButtonID(), true
 			}
 		}
 	} else if btnCtx.Message.ListMessage != nil {
 		for _, section := range btnCtx.Message.ListMessage.Sections {
 			for _, row := range section.Rows {
-				if row.Title != nil {
-					if strings.EqualFold(strings.TrimSpace(*row.Title), strings.TrimSpace(text)) {
-						return *row.Title, *row.RowID, true
-					}
+				title := row.GetTitle()
+				if title != "" && strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(text)) {
+					return title, row.GetRowID(), true
 				}
 			}
 		}

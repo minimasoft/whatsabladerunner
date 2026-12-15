@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"whatsabladerunner/pkg/safety"
 )
 
 // Behavior status constants
@@ -16,7 +18,7 @@ const (
 	StatusDisabled = "disabled"
 )
 
-// Behavior represents a behavior instance stored as a JSON file
+// Behavior represents a behavior instance stored as a JSON file.
 type Behavior struct {
 	ID        int    `json:"id"`
 	Contact   string `json:"contact"`
@@ -26,23 +28,23 @@ type Behavior struct {
 	Timestamp int64  `json:"timestamp"` // Unix timestamp of creation
 }
 
-// BehaviorManager handles all behavior file operations
+// BehaviorManager handles all behavior file operations safely.
 type BehaviorManager struct {
+	mu           sync.Mutex
 	BehaviorsDir string
 }
 
-// NewBehaviorManager creates a new BehaviorManager for the given behaviors directory
+// NewBehaviorManager creates a new BehaviorManager for the given behaviors directory.
 func NewBehaviorManager(behaviorsDir string) *BehaviorManager {
 	return &BehaviorManager{
 		BehaviorsDir: behaviorsDir,
 	}
 }
 
-// getNextID gets the next auto-increment ID
-func (bm *BehaviorManager) getNextID() (int, error) {
+// getNextIDLocked gets the next auto-increment ID. Caller must hold bm.mu.
+func (bm *BehaviorManager) getNextIDLocked() (int, error) {
 	lastIDPath := filepath.Join(bm.BehaviorsDir, "_last_id")
 
-	// Ensure directory exists
 	if err := os.MkdirAll(bm.BehaviorsDir, 0755); err != nil {
 		return 0, fmt.Errorf("failed to create behaviors directory: %w", err)
 	}
@@ -50,7 +52,7 @@ func (bm *BehaviorManager) getNextID() (int, error) {
 	data, err := os.ReadFile(lastIDPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if err := os.WriteFile(lastIDPath, []byte("1"), 0644); err != nil {
+			if err := safety.WriteFileAtomic(lastIDPath, []byte("1"), 0600); err != nil {
 				return 0, fmt.Errorf("failed to write initial _last_id: %w", err)
 			}
 			return 1, nil
@@ -65,7 +67,7 @@ func (bm *BehaviorManager) getNextID() (int, error) {
 	}
 
 	nextID := lastID + 1
-	if err := os.WriteFile(lastIDPath, []byte(strconv.Itoa(nextID)), 0644); err != nil {
+	if err := safety.WriteFileAtomic(lastIDPath, []byte(strconv.Itoa(nextID)), 0600); err != nil {
 		return 0, fmt.Errorf("failed to update _last_id: %w", err)
 	}
 
@@ -76,15 +78,12 @@ func (bm *BehaviorManager) behaviorPath(id int) string {
 	return filepath.Join(bm.BehaviorsDir, fmt.Sprintf("%d.json", id))
 }
 
-// EnableBehavior creates a new enabled behavior
+// EnableBehavior creates a new enabled behavior atomically.
 func (bm *BehaviorManager) EnableBehavior(contact, name, comments string) (*Behavior, error) {
-	// Validate that the behavior template exists in config/modes/behavior/
-	// We need to know where config/modes/behavior is.
-	// Actually, the Manager only knows about storage. The validation might belong higher up?
-	// But it's good to prevent enabling non-existent behaviors.
-	// For now, we'll assume the caller (Action) validates or we trust the user.
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
 
-	nextID, err := bm.getNextID()
+	nextID, err := bm.getNextIDLocked()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get next ID: %w", err)
 	}
@@ -103,7 +102,7 @@ func (bm *BehaviorManager) EnableBehavior(contact, name, comments string) (*Beha
 		return nil, fmt.Errorf("failed to marshal behavior: %w", err)
 	}
 
-	if err := os.WriteFile(bm.behaviorPath(behavior.ID), data, 0644); err != nil {
+	if err := safety.WriteFileAtomic(bm.behaviorPath(behavior.ID), data, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write behavior file: %w", err)
 	}
 
@@ -111,8 +110,11 @@ func (bm *BehaviorManager) EnableBehavior(contact, name, comments string) (*Beha
 	return behavior, nil
 }
 
-// DisableBehavior removes the behavior file
+// DisableBehavior removes the behavior file.
 func (bm *BehaviorManager) DisableBehavior(id int) error {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
 	path := bm.behaviorPath(id)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return fmt.Errorf("behavior %d not found", id)
@@ -126,8 +128,11 @@ func (bm *BehaviorManager) DisableBehavior(id int) error {
 	return nil
 }
 
-// GetActiveBehaviors returns all enabled behaviors for a specific contact
+// GetActiveBehaviors returns all enabled behaviors for a specific contact.
 func (bm *BehaviorManager) GetActiveBehaviors(contact string) ([]Behavior, error) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
 	entries, err := os.ReadDir(bm.BehaviorsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -162,8 +167,11 @@ func (bm *BehaviorManager) GetActiveBehaviors(contact string) ([]Behavior, error
 	return matchBehaviors, nil
 }
 
-// GetAllActiveBehaviors returns all enabled behaviors across all contacts
+// GetAllActiveBehaviors returns all enabled behaviors across all contacts.
 func (bm *BehaviorManager) GetAllActiveBehaviors() ([]Behavior, error) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
 	entries, err := os.ReadDir(bm.BehaviorsDir)
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -18,6 +18,13 @@ func New(dbPath string) (*HistoryStore, error) {
 		return nil, fmt.Errorf("failed to open history db: %w", err)
 	}
 
+	// Enable WAL mode, busy timeout, and foreign keys for concurrent safety
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to configure sqlite pragmas: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
 	// Create tables if not exists
 	query := `
 	CREATE TABLE IF NOT EXISTS messages (
@@ -51,6 +58,14 @@ func New(dbPath string) (*HistoryStore, error) {
 	}
 
 	return &HistoryStore{db: db}, nil
+}
+
+// Close cleanly closes the underlying SQLite database.
+func (h *HistoryStore) Close() error {
+	if h == nil || h.db == nil {
+		return nil
+	}
+	return h.db.Close()
 }
 
 func (h *HistoryStore) SaveMessage(messageID, chatJID, senderJID, content string, timestamp time.Time, isFromMe bool) error {

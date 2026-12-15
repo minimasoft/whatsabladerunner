@@ -2,6 +2,7 @@ package cerebras
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -97,7 +98,10 @@ type ChatResponse struct {
 }
 
 // Chat sends a chat request to the Cerebras API
-func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*llm.Message, error) {
+func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[string]interface{}) (*llm.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Build request with defaults
 	reqBody := ChatRequest{
 		Model:       c.Model,
@@ -136,7 +140,7 @@ func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*
 	for attempt := 1; attempt <= 3; attempt++ {
 		fmt.Printf("[Cerebras] Attempt %d/3: Sending request to model %s with %d messages...\n", attempt, c.Model, len(messages))
 
-		req, err := http.NewRequest("POST", c.BaseURL, bytes.NewBuffer(jsonData))
+		req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL, bytes.NewBuffer(jsonData))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)
 		}
@@ -169,9 +173,13 @@ func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*
 		}
 
 		if resp != nil {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %s: %s", resp.Status, string(body))
+		}
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 
 		backoff := 0 * time.Second
@@ -184,7 +192,11 @@ func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*
 
 		if attempt < 3 {
 			fmt.Printf("[Cerebras] Attempt %d failed: %v. Retrying in %v...\n", attempt, lastErr, backoff)
-			time.Sleep(backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		} else {
 			fmt.Printf("[Cerebras] Attempt %d failed: %v.\n", attempt, lastErr)
 		}

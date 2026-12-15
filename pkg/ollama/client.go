@@ -2,6 +2,7 @@ package ollama
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,7 +50,10 @@ type ChatResponse struct {
 	Done    bool        `json:"done"`
 }
 
-func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*llm.Message, error) {
+func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[string]interface{}) (*llm.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	finalOptions := make(map[string]interface{})
 	for k, v := range c.DefaultOptions {
 		finalOptions[k] = v
@@ -76,7 +80,12 @@ func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*
 	for attempt := 1; attempt <= 3; attempt++ {
 		fmt.Printf("[Ollama] Attempt %d/3: Sending request to model %s with %d messages...\n", attempt, c.Model, len(messages))
 
-		resp, lastErr = c.Client.Post(c.BaseURL+"/api/chat", "application/json", bytes.NewBuffer(jsonData))
+		req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+"/api/chat", bytes.NewBuffer(jsonData))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, lastErr = c.Client.Do(req)
 
 		if lastErr == nil && resp.StatusCode == http.StatusOK {
 			// Success
@@ -94,13 +103,25 @@ func (c *Client) Chat(messages []llm.Message, options map[string]interface{}) (*
 		}
 
 		if resp != nil {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %s: %s", resp.Status, string(body))
 		}
 
-		fmt.Printf("[Ollama] Attempt %d failed: %v. Retrying in 2s...\n", attempt, lastErr)
-		time.Sleep(2 * time.Second)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		if attempt < 3 {
+			fmt.Printf("[Ollama] Attempt %d failed: %v. Retrying in 2s...\n", attempt, lastErr)
+			select {
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			fmt.Printf("[Ollama] Attempt %d failed: %v.\n", attempt, lastErr)
+		}
 	}
 
 	finalErr := fmt.Errorf("failed after 3 attempts. Last error: %w", lastErr)

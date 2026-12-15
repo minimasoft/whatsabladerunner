@@ -1,5 +1,7 @@
 package llm
 
+import "context"
+
 // Message represents a chat message with role and content.
 type Message struct {
 	Role    string `json:"role"`
@@ -8,5 +10,5 @@ type Message struct {
 
 // Client is the common interface for LLM providers.
 type Client interface {
-	Chat(messages []Message, options map[string]interface{}) (*Message, error)
+	Chat(ctx context.Context, messages []Message, options map[string]interface{}) (*Message, error)
 }
