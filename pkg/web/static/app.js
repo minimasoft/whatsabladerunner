@@ -33,8 +33,26 @@
     return [h ? h + 'h' : '', m ? m + 'm' : '', s + 's'].filter(Boolean).join(' ');
   }
 
+  let toastTimer = null;
+  function showToast(msg, kind = 'ok') {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'toast ' + kind;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+  }
+
   async function api(path, opts = {}) {
-    const res = await fetch(path, opts);
+    const method = (opts.method || 'GET').toUpperCase();
+    const headers = Object.assign({}, opts.headers || {});
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers['X-Blady-UI'] = '1';
+      if (opts.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+    }
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
       showAuthOverlay();
       throw new Error('Unauthorized');
@@ -340,39 +358,103 @@
 
     const allTasks = tasksData.tasks || [];
     const deleted = tasksData.deleted_tasks || [];
-    const renderTask = (t, isDel) => `
+    const renderTask = (t, isDel) => {
+      const actions = [];
+      if (!isDel) {
+        if (t.status === 'unconfirmed') actions.push(`<button class="btn small primary" data-task-act="confirm" data-task-id="${t.id}">Confirm</button>`);
+        if (t.status === 'running' || t.status === 'pending') actions.push(`<button class="btn small" data-task-act="pause" data-task-id="${t.id}">Pause</button>`);
+        if (t.status === 'paused') actions.push(`<button class="btn small primary" data-task-act="resume" data-task-id="${t.id}">Resume</button>`);
+        actions.push(`<button class="btn small danger" data-task-act="delete" data-task-id="${t.id}">Delete</button>`);
+      }
+      return `
       <div class="item-box">
         <div class="card-header">
           <div><span class="mono strong">#${t.id}</span> <span class="pill ${isDel ? 'err' : t.status === 'running' ? 'ok' : 'warn'}">${esc(isDel ? 'deleted' : t.status)}</span></div>
-          <span class="mono small muted">${esc(t.contact)}</span>
+          <div class="toolbar-inline">
+            <span class="mono small muted">${esc(t.contact)}</span>
+            ${actions.join('')}
+          </div>
         </div>
         <div class="strong">${esc(t.objective)}</div>
         <div class="small muted mt-sm">Orders: ${esc(t.original_orders)}</div>
         ${t.schedule_datetime ? `<div class="small muted mono">Scheduled: ${esc(t.schedule_datetime)}</div>` : ''}
       </div>
     `;
-    document.getElementById('tasks-container').innerHTML =
+    };
+    const tasksContainer = document.getElementById('tasks-container');
+    tasksContainer.innerHTML =
       (allTasks.length ? allTasks.map(t => renderTask(t, false)).join('') : '<div class="muted small">No tasks.</div>') +
       (deleted.length ? `<h3 class="mt-md">Deleted Archive (${deleted.length})</h3>` + deleted.map(t => renderTask(t, true)).join('') : '');
 
+    tasksContainer.querySelectorAll('[data-task-act]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.taskId;
+        const act = btn.dataset.taskAct;
+        if (act === 'delete' && !confirm(`Delete task #${id}?`)) return;
+        try {
+          if (act === 'delete') {
+            await api(`/api/tasks/${id}`, { method: 'DELETE' });
+          } else {
+            await api(`/api/tasks/${id}/${act}`, { method: 'POST' });
+          }
+          showToast(`Task #${id}: ${act} succeeded`);
+          await loadTasksAndBehaviors();
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      });
+    });
+
     const activeB = behavData.active || [];
-    document.getElementById('behaviors-active').innerHTML = activeB.length ? activeB.map(b => `
+    const activeEl = document.getElementById('behaviors-active');
+    activeEl.innerHTML = activeB.length ? activeB.map(b => `
       <div class="item-box">
         <div class="card-header">
           <span class="pill info">${esc(b.name)}</span>
-          <span class="mono small muted">${esc(b.contact)}</span>
+          <div class="toolbar-inline">
+            <span class="mono small muted">${esc(b.contact)}</span>
+            <button class="btn small danger" data-beh-disable="${b.id}">Disable</button>
+          </div>
         </div>
         <div class="small">${esc(b.comments || '—')}</div>
       </div>
     `).join('') : '<div class="muted small">No active behaviors.</div>';
 
+    activeEl.querySelectorAll('[data-beh-disable]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/behaviors/${btn.dataset.behDisable}`, { method: 'DELETE' });
+          showToast('Behavior disabled');
+          await loadTasksAndBehaviors();
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      });
+    });
+
     const templates = behavData.templates || [];
-    document.getElementById('behaviors-templates').innerHTML = templates.length ? templates.map(t => `
+    const tplSelect = document.getElementById('beh-enable-name');
+    if (tplSelect) {
+      tplSelect.innerHTML = templates.map(t => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+    }
+    const tplContainer = document.getElementById('behaviors-templates');
+    tplContainer.innerHTML = templates.length ? templates.map(t => `
       <details class="item-box">
-        <summary>${esc(t.name)}.txt</summary>
+        <summary>${esc(t.name)}.txt <button type="button" class="btn small" data-tpl-edit="${esc(t.name)}" style="margin-left:8px">Edit</button></summary>
         <pre class="code-block mt-sm">${esc(t.content)}</pre>
       </details>
     `).join('') : '<div class="muted small">No behavior templates found.</div>';
+
+    tplContainer.querySelectorAll('[data-tpl-edit]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const tpl = templates.find(x => x.name === btn.dataset.tplEdit);
+        if (!tpl) return;
+        document.getElementById('tpl-edit-name').value = tpl.name;
+        document.getElementById('tpl-edit-content').value = tpl.content;
+        document.getElementById('behavior-template-form').classList.remove('hidden');
+      });
+    });
   }
 
   async function loadSafety() {
@@ -520,11 +602,46 @@
 
   async function loadConfig() {
     const data = await api('/api/config');
+    const b = data.batata || {};
+    const env = data.environment || {};
+
+    const langSelect = document.getElementById('cfg-language');
+    langSelect.innerHTML = (data.supported_languages || []).map(l =>
+      `<option value="${l.id}">${esc(l.label)}</option>`
+    ).join('');
+    langSelect.value = String(b.language || 2);
+
+    document.getElementById('cfg-brain-provider').value = b.brain_provider || 'none';
+    document.getElementById('cfg-ollama-host').value = b.ollama_host || 'http://localhost';
+    document.getElementById('cfg-ollama-port').value = b.ollama_port || '11434';
+    document.getElementById('cfg-ollama-model').value = b.ollama_model || '';
+    document.getElementById('cfg-cerebras-model').value = b.cerebras_model || '';
+    document.getElementById('cfg-cerebras-key').value = '';
+    document.getElementById('cfg-clear-cerebras-key').checked = false;
+    document.getElementById('cfg-timeout').value = b.timeout_seconds || 180;
+    document.getElementById('cfg-log-llm').checked = !!env.blady_log_llm;
+    document.getElementById('cfg-transcription-server').value = b.transcription_server || '';
+    document.getElementById('cfg-transcription-model').value = b.transcription_model || '';
+    document.getElementById('cfg-transcription-key').value = '';
+    document.getElementById('cfg-clear-transcription-key').checked = false;
+
+    const cBadge = document.getElementById('cfg-cerebras-badge');
+    cBadge.textContent = b.cerebras_key_configured ? `key: ${b.cerebras_key_source}` : 'no key';
+    cBadge.className = 'pill ' + (b.cerebras_key_configured ? 'ok' : 'warn');
+
+    const tBadge = document.getElementById('cfg-transcription-badge');
+    tBadge.textContent = b.transcription_key_configured ? 'key configured' : 'no key';
+    tBadge.className = 'pill ' + (b.transcription_key_configured ? 'ok' : 'muted');
+
+    const cList = document.getElementById('cerebras-models-list');
+    if (cList && !cList.children.length) {
+      cList.innerHTML = (data.cerebras_preset_models || []).map(m => `<option value="${esc(m)}">`).join('');
+    }
+
     const renderKV = (obj) => `<table class="kv-table">` +
       Object.entries(obj || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</td></tr>`).join('') +
       `</table>`;
-    document.getElementById('config-batata').innerHTML = renderKV(data.batata);
-    document.getElementById('config-env').innerHTML = renderKV(data.environment);
+    document.getElementById('config-env').innerHTML = renderKV(env);
 
     const custom = (data.actions || []).filter(a => a.is_custom);
     document.getElementById('config-custom-actions').innerHTML = custom.length ? custom.map(a => `
@@ -577,6 +694,171 @@
     document.getElementById('media-type-filter').addEventListener('change', loadMedia);
     document.getElementById('media-chat-filter').addEventListener('input', loadMedia);
     document.getElementById('logs-tag-filter').addEventListener('change', loadLLMLogs);
+
+    // Config save & live LLM test
+    document.getElementById('config-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            brain_provider: document.getElementById('cfg-brain-provider').value,
+            language: parseInt(document.getElementById('cfg-language').value, 10),
+            ollama_host: document.getElementById('cfg-ollama-host').value,
+            ollama_port: document.getElementById('cfg-ollama-port').value,
+            ollama_model: document.getElementById('cfg-ollama-model').value,
+            cerebras_model: document.getElementById('cfg-cerebras-model').value,
+            cerebras_key: document.getElementById('cfg-cerebras-key').value,
+            clear_cerebras_key: document.getElementById('cfg-clear-cerebras-key').checked,
+            timeout_seconds: parseInt(document.getElementById('cfg-timeout').value, 10),
+            blady_log_llm: document.getElementById('cfg-log-llm').checked,
+            transcription_server: document.getElementById('cfg-transcription-server').value,
+            transcription_model: document.getElementById('cfg-transcription-model').value,
+            transcription_server_key: document.getElementById('cfg-transcription-key').value,
+            clear_transcription_key: document.getElementById('cfg-clear-transcription-key').checked,
+          }),
+        });
+        showToast('Configuration saved and applied live');
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('btn-test-llm').addEventListener('click', async () => {
+      const box = document.getElementById('llm-test-result');
+      box.classList.remove('hidden');
+      box.textContent = 'Testing connection...';
+      try {
+        const res = await api('/api/config/test-llm', {
+          method: 'POST',
+          body: JSON.stringify({
+            brain_provider: document.getElementById('cfg-brain-provider').value,
+            ollama_host: document.getElementById('cfg-ollama-host').value,
+            ollama_port: document.getElementById('cfg-ollama-port').value,
+            ollama_model: document.getElementById('cfg-ollama-model').value,
+            cerebras_key: document.getElementById('cfg-cerebras-key').value,
+            cerebras_model: document.getElementById('cfg-cerebras-model').value,
+          }),
+        });
+        if (res.ok) {
+          const models = res.models || [];
+          box.innerHTML = `<span class="pill ok">OK</span> Connected to <strong>${esc(res.provider)}</strong> (${models.length} models found)`;
+          if (res.provider === 'ollama') {
+            document.getElementById('ollama-models-list').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
+          } else if (res.provider === 'cerebras' && models.length) {
+            document.getElementById('cerebras-models-list').innerHTML = models.map(m => `<option value="${esc(m)}">`).join('');
+          }
+        } else {
+          box.innerHTML = `<span class="pill err">${res.auth_dead ? 'DEAD TOKEN' : 'ERROR'}</span> ${esc(res.error || 'Connection failed')}`;
+        }
+      } catch (err) {
+        box.innerHTML = `<span class="pill err">ERROR</span> ${esc(err.message)}`;
+      }
+    });
+
+    // Memories edit/save
+    document.getElementById('btn-edit-memories').addEventListener('click', () => {
+      document.getElementById('memories-textarea').value = document.getElementById('memories-content').textContent === '(empty)' ? '' : document.getElementById('memories-content').textContent;
+      document.getElementById('memories-content').classList.add('hidden');
+      document.getElementById('memories-editor').classList.remove('hidden');
+    });
+    document.getElementById('btn-cancel-memories').addEventListener('click', () => {
+      document.getElementById('memories-editor').classList.add('hidden');
+      document.getElementById('memories-content').classList.remove('hidden');
+    });
+    document.getElementById('btn-save-memories').addEventListener('click', async () => {
+      try {
+        await api('/api/memories', {
+          method: 'PUT',
+          body: JSON.stringify({ content: document.getElementById('memories-textarea').value }),
+        });
+        document.getElementById('memories-editor').classList.add('hidden');
+        document.getElementById('memories-content').classList.remove('hidden');
+        showToast('Memories saved');
+        await loadPromptsTab();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
+    // Tasks & Behaviors forms
+    document.getElementById('btn-toggle-new-task').addEventListener('click', () => {
+      document.getElementById('new-task-form').classList.toggle('hidden');
+    });
+    document.getElementById('btn-cancel-new-task').addEventListener('click', () => {
+      document.getElementById('new-task-form').classList.add('hidden');
+    });
+    document.getElementById('new-task-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/tasks', {
+          method: 'POST',
+          body: JSON.stringify({
+            contact: document.getElementById('task-new-contact').value,
+            objective: document.getElementById('task-new-objective').value,
+            original_orders: document.getElementById('task-new-orders').value,
+            schedule_datetime: document.getElementById('task-new-schedule').value,
+          }),
+        });
+        e.target.reset();
+        e.target.classList.add('hidden');
+        showToast('Task created');
+        await loadTasksAndBehaviors();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('btn-toggle-enable-behavior').addEventListener('click', () => {
+      document.getElementById('enable-behavior-form').classList.toggle('hidden');
+    });
+    document.getElementById('btn-cancel-enable-behavior').addEventListener('click', () => {
+      document.getElementById('enable-behavior-form').classList.add('hidden');
+    });
+    document.getElementById('enable-behavior-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/behaviors', {
+          method: 'POST',
+          body: JSON.stringify({
+            contact: document.getElementById('beh-enable-contact').value,
+            name: document.getElementById('beh-enable-name').value,
+            comments: document.getElementById('beh-enable-comments').value,
+          }),
+        });
+        e.target.reset();
+        e.target.classList.add('hidden');
+        showToast('Behavior enabled');
+        await loadTasksAndBehaviors();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
+    document.getElementById('btn-toggle-new-template').addEventListener('click', () => {
+      document.getElementById('tpl-edit-name').value = '';
+      document.getElementById('tpl-edit-content').value = '';
+      document.getElementById('behavior-template-form').classList.toggle('hidden');
+    });
+    document.getElementById('btn-cancel-template').addEventListener('click', () => {
+      document.getElementById('behavior-template-form').classList.add('hidden');
+    });
+    document.getElementById('behavior-template-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('tpl-edit-name').value.trim();
+      try {
+        await api(`/api/behaviors/templates/${encodeURIComponent(name)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ content: document.getElementById('tpl-edit-content').value }),
+        });
+        e.target.classList.add('hidden');
+        showToast(`Template ${name}.txt saved`);
+        await loadTasksAndBehaviors();
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
 
     document.getElementById('auth-form').addEventListener('submit', async (e) => {
       e.preventDefault();

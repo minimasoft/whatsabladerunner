@@ -49,6 +49,7 @@
     </aside>
 
     <main class="main">
+      <div id="toast" class="toast hidden"></div>
       <!-- OVERVIEW -->
       <section id="tab-overview" class="tab-panel active">
         <div class="panel-header">
@@ -149,16 +150,74 @@
           </div>
         </div>
         <div class="card mb-md">
-          <h2>Tasks</h2>
+          <div class="card-header">
+            <h2>Tasks</h2>
+            <button id="btn-toggle-new-task" class="btn small primary">+ New Task</button>
+          </div>
+          <form id="new-task-form" class="item-box mb-sm hidden">
+            <div class="form-grid">
+              <label>Contact JID
+                <input id="task-new-contact" type="text" placeholder="e.g. 54911...@s.whatsapp.net" required>
+              </label>
+              <label>Schedule (optional, YYYY-MM-DDTHH:MM)
+                <input id="task-new-schedule" type="text" placeholder="2026-12-31T09:00">
+              </label>
+            </div>
+            <label class="mt-sm">Objective
+              <input id="task-new-objective" type="text" placeholder="What should Blady accomplish?" required>
+            </label>
+            <label class="mt-sm">Original Orders
+              <textarea id="task-new-orders" rows="2" placeholder="Detailed instructions for Blady..." required></textarea>
+            </label>
+            <div class="toolbar-inline mt-sm">
+              <button type="submit" class="btn primary small">Create Task (Unconfirmed)</button>
+              <button type="button" id="btn-cancel-new-task" class="btn small">Cancel</button>
+            </div>
+          </form>
           <div id="tasks-container" class="stack"></div>
         </div>
         <div class="two-col">
           <div class="card">
-            <h2>Active Behaviors</h2>
+            <div class="card-header">
+              <h2>Active Behaviors</h2>
+              <button id="btn-toggle-enable-behavior" class="btn small primary">+ Enable</button>
+            </div>
+            <form id="enable-behavior-form" class="item-box mb-sm hidden">
+              <div class="form-grid">
+                <label>Contact JID
+                  <input id="beh-enable-contact" type="text" placeholder="e.g. 54911...@s.whatsapp.net" required>
+                </label>
+                <label>Behavior Template
+                  <select id="beh-enable-name" required></select>
+                </label>
+              </div>
+              <label class="mt-sm">Comments (optional)
+                <input id="beh-enable-comments" type="text" placeholder="Extra instructions for this contact...">
+              </label>
+              <div class="toolbar-inline mt-sm">
+                <button type="submit" class="btn primary small">Enable Behavior</button>
+                <button type="button" id="btn-cancel-enable-behavior" class="btn small">Cancel</button>
+              </div>
+            </form>
             <div id="behaviors-active" class="stack"></div>
           </div>
           <div class="card">
-            <h2>Behavior Templates</h2>
+            <div class="card-header">
+              <h2>Behavior Templates</h2>
+              <button id="btn-toggle-new-template" class="btn small">+ New Template</button>
+            </div>
+            <form id="behavior-template-form" class="item-box mb-sm hidden">
+              <label>Template Name (<code>[a-zA-Z0-9_-]+</code>)
+                <input id="tpl-edit-name" type="text" placeholder="e.g. concise_replies" required>
+              </label>
+              <label class="mt-sm">Instructions
+                <textarea id="tpl-edit-content" rows="5" placeholder="Behavior prompt instructions..."></textarea>
+              </label>
+              <div class="toolbar-inline mt-sm">
+                <button type="submit" class="btn primary small">Save Template</button>
+                <button type="button" id="btn-cancel-template" class="btn small">Cancel</button>
+              </div>
+            </form>
             <div id="behaviors-templates" class="stack"></div>
           </div>
         </div>
@@ -200,6 +259,7 @@
         </div>
         <div class="card">
           <h2>Watcher Rules &amp; Protocol</h2>
+          <p class="muted small">Watcher rules are read-only here by design (<code>DESIGN.md</code>); edit files under <code>config/watcher/rules/</code> directly on disk.</p>
           <div id="watcher-rules" class="stack"></div>
         </div>
       </section>
@@ -247,9 +307,19 @@
           <div class="card">
             <div class="card-header">
               <h2>Long-Term Memories (<code>memories.txt</code>)</h2>
-              <span id="memories-meta" class="muted mono small"></span>
+              <div class="toolbar-inline">
+                <span id="memories-meta" class="muted mono small"></span>
+                <button id="btn-edit-memories" class="btn small">Edit</button>
+              </div>
             </div>
             <pre id="memories-content" class="code-block"></pre>
+            <div id="memories-editor" class="hidden">
+              <textarea id="memories-textarea" rows="12" class="mono"></textarea>
+              <div class="toolbar-inline mt-sm">
+                <button id="btn-save-memories" class="btn primary small">Save Memories</button>
+                <button id="btn-cancel-memories" class="btn small">Cancel</button>
+              </div>
+            </div>
           </div>
           <div class="card">
             <h2>Config &amp; Prompt Templates</h2>
@@ -313,21 +383,104 @@
       <!-- CONFIGURATION -->
       <section id="tab-config" class="tab-panel">
         <div class="panel-header">
-          <h1>Configuration <span class="muted small">(Secrets Redacted)</span></h1>
+          <h1>Configuration <span class="muted small">(Secrets Write-Only)</span></h1>
         </div>
-        <div class="two-col">
-          <div class="card">
-            <h2>Batata Config</h2>
-            <div id="config-batata"></div>
+        <form id="config-form">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <h2>LLM Brain</h2>
+                <button type="button" id="btn-test-llm" class="btn small">Test Connection &amp; Fetch Models</button>
+              </div>
+              <div id="llm-test-result" class="callout hidden"></div>
+              <div class="stack">
+                <label>Brain Provider
+                  <select id="cfg-brain-provider">
+                    <option value="ollama">Ollama (Local)</option>
+                    <option value="cerebras">Cerebras (Cloud)</option>
+                    <option value="none">None (Offline)</option>
+                  </select>
+                </label>
+
+                <div id="cfg-ollama-group" class="item-box stack">
+                  <div class="strong small">Ollama Settings</div>
+                  <div class="form-grid">
+                    <label>Host
+                      <input id="cfg-ollama-host" type="text" placeholder="http://localhost">
+                    </label>
+                    <label>Port
+                      <input id="cfg-ollama-port" type="text" placeholder="11434">
+                    </label>
+                  </div>
+                  <label>Model
+                    <input id="cfg-ollama-model" type="text" list="ollama-models-list" placeholder="qwen3:8b">
+                    <datalist id="ollama-models-list"></datalist>
+                  </label>
+                </div>
+
+                <div id="cfg-cerebras-group" class="item-box stack">
+                  <div class="strong small">Cerebras Settings <span id="cfg-cerebras-badge" class="pill muted"></span></div>
+                  <label>API Key (leave blank to keep current)
+                    <input id="cfg-cerebras-key" type="password" autocomplete="off" placeholder="csk-...">
+                  </label>
+                  <label class="toggle-label">
+                    <input id="cfg-clear-cerebras-key" type="checkbox"> Clear stored Cerebras key
+                  </label>
+                  <label>Model
+                    <input id="cfg-cerebras-model" type="text" list="cerebras-models-list" placeholder="gpt-oss-120b">
+                    <datalist id="cerebras-models-list"></datalist>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>General &amp; Transcription</h2>
+              <div class="stack">
+                <label>Language
+                  <select id="cfg-language"></select>
+                </label>
+                <label>Request Timeout (seconds)
+                  <input id="cfg-timeout" type="number" min="5" max="3600" value="180">
+                </label>
+                <label class="toggle-label">
+                  <input id="cfg-log-llm" type="checkbox"> Enable LLM prompt/response file logging (<code>BLADY_LOG_LLM</code>)
+                </label>
+
+                <div class="item-box stack">
+                  <div class="strong small">Audio Transcription <span id="cfg-transcription-badge" class="pill muted"></span></div>
+                  <label>Transcription Server URL
+                    <input id="cfg-transcription-server" type="text" placeholder="http://localhost:8000">
+                  </label>
+                  <label>Transcription Model
+                    <input id="cfg-transcription-model" type="text" placeholder="Systran/faster-whisper-large-v3">
+                  </label>
+                  <label>Transcription API Key (leave blank to keep current)
+                    <input id="cfg-transcription-key" type="password" autocomplete="off" placeholder="Optional API key">
+                  </label>
+                  <label class="toggle-label">
+                    <input id="cfg-clear-transcription-key" type="checkbox"> Clear stored transcription key
+                  </label>
+                </div>
+              </div>
+            </div>
           </div>
+
+          <div class="toolbar-inline mt-md">
+            <button type="submit" class="btn primary">Save &amp; Apply Configuration</button>
+            <span id="cfg-save-hint" class="muted small">Changes apply live without restarting Blady.</span>
+          </div>
+        </form>
+
+        <div class="two-col mt-md">
           <div class="card">
             <h2>Runtime Environment</h2>
             <div id="config-env"></div>
           </div>
-        </div>
-        <div class="card mt-md">
-          <h2>Custom HTTP Actions</h2>
-          <div id="config-custom-actions" class="stack"></div>
+          <div class="card">
+            <h2>Custom HTTP Actions</h2>
+            <div id="config-custom-actions" class="stack"></div>
+          </div>
         </div>
       </section>
     </main>

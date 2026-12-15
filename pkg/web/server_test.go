@@ -376,3 +376,110 @@ func TestInspectorWhatsAppQRAndAuthHealth(t *testing.T) {
 		t.Fatalf("unexpected llm status: %+v", llmMap)
 	}
 }
+
+func TestInspectorConfigManagementAndCSRF(t *testing.T) {
+	srv, application, _ := setupTestServer(t, "")
+	h := srv.Handler()
+
+	// 1. CSRF: mutating request without X-Blady-UI -> 403
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{"brain_provider":"none"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-Blady-UI, got %d", rec.Code)
+	}
+
+	// 2. CSRF: cross-origin Origin header -> 403
+	req = httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{"brain_provider":"none"}`))
+	req.Host = "127.0.0.1:8787"
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin Origin, got %d", rec.Code)
+	}
+
+	// 3. Valid PUT /api/config updates fields, preserves existing key when blank, and never leaks key
+	req = httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{
+		"brain_provider": "none",
+		"language": 1,
+		"timeout_seconds": 90,
+		"cerebras_key": "",
+		"blady_log_llm": false
+	}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "csk-secret-api-key") {
+		t.Fatalf("secret leaked in PUT /api/config response")
+	}
+	cfg := application.Batata.GetConfig()
+	if cfg.BrainProvider != "none" || cfg.Language != batata.LangSpanish || cfg.TimeoutSeconds != 90 || cfg.CerebrasKey != "csk-secret-api-key-1234567890" {
+		t.Fatalf("unexpected updated config: %+v", cfg)
+	}
+
+	// 4. Clear cerebras key
+	req = httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{"clear_cerebras_key": true}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || application.Batata.GetConfig().CerebrasKey != "" {
+		t.Fatalf("expected cerebras key cleared, code=%d key=%q", rec.Code, application.Batata.GetConfig().CerebrasKey)
+	}
+
+	// 5. POST /api/config/test-llm against mock Ollama server
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"},{"name":"llama3.2:latest"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockOllama.Close()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/config/test-llm", bytes.NewBufferString(`{"brain_provider":"ollama","ollama_host":"`+mockOllama.URL+`","ollama_port":""}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "qwen3:8b") {
+		t.Fatalf("POST /api/config/test-llm failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. PUT /api/memories persists atomically
+	req = httptest.NewRequest(http.MethodPut, "/api/memories", bytes.NewBufferString(`{"content":"Prefers espresso."}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Prefers espresso.") {
+		t.Fatalf("PUT /api/memories failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Task CRUD + Behavior template validation
+	req = httptest.NewRequest(http.MethodPost, "/api/tasks", bytes.NewBufferString(`{"contact":"12345@s.whatsapp.net","objective":"Say hi","original_orders":"Greet politely"}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/tasks failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/behaviors/templates/..bad", bytes.NewBufferString(`{"content":"evil"}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid behavior template name, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/behaviors/templates/concise_reply", bytes.NewBufferString(`{"content":"Keep replies short."}`))
+	req.Header.Set("X-Blady-UI", "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT behavior template failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

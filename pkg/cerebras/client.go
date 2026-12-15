@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -236,8 +237,8 @@ func (c *Client) modelsURL() string {
 	return base + "/models"
 }
 
-// CheckAuth verifies whether the configured Cerebras API key is accepted by querying /models (0 completion tokens).
-func (c *Client) CheckAuth(ctx context.Context) error {
+// ListModels queries Cerebras /models (0 completion tokens) and returns sorted model IDs.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -246,26 +247,48 @@ func (c *Client) CheckAuth(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, c.modelsURL(), nil)
 	if err != nil {
-		return fmt.Errorf("failed to create auth check request: %w", err)
+		return nil, fmt.Errorf("failed to create auth check request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		return fmt.Errorf("cerebras auth check failed: %w", err)
+		return nil, fmt.Errorf("cerebras auth check failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return &llm.AuthError{
+		return nil, &llm.AuthError{
 			Provider:   "cerebras",
 			StatusCode: resp.StatusCode,
 			Message:    strings.TrimSpace(string(body)),
 		}
 	}
-	return fmt.Errorf("cerebras auth check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cerebras models check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return []string{}, nil
+	}
+	models := make([]string, 0, len(parsed.Data))
+	for _, m := range parsed.Data {
+		if m.ID != "" {
+			models = append(models, m.ID)
+		}
+	}
+	sort.Strings(models)
+	return models, nil
+}
+
+// CheckAuth verifies whether the configured Cerebras API key is accepted by querying /models (0 completion tokens).
+func (c *Client) CheckAuth(ctx context.Context) error {
+	_, err := c.ListModels(ctx)
+	return err
 }

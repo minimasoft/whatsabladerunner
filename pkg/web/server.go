@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -62,14 +63,25 @@ func NewServer(a *app.App, cfg Config) *Server {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/whatsapp/qr.png", s.handleWhatsAppQR)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("PUT /api/config", s.handleUpdateConfig)
+	mux.HandleFunc("POST /api/config/test-llm", s.handleTestLLM)
 	mux.HandleFunc("GET /api/contacts", s.handleContacts)
 	mux.HandleFunc("GET /api/chats", s.handleChats)
 	mux.HandleFunc("GET /api/chats/{jid}/messages", s.handleChatMessages)
 	mux.HandleFunc("GET /api/tasks", s.handleTasks)
+	mux.HandleFunc("POST /api/tasks", s.handleCreateTask)
+	mux.HandleFunc("POST /api/tasks/{id}/confirm", s.handleConfirmTask)
+	mux.HandleFunc("POST /api/tasks/{id}/pause", s.handlePauseTask)
+	mux.HandleFunc("POST /api/tasks/{id}/resume", s.handleResumeTask)
+	mux.HandleFunc("DELETE /api/tasks/{id}", s.handleDeleteTask)
 	mux.HandleFunc("GET /api/behaviors", s.handleBehaviors)
+	mux.HandleFunc("POST /api/behaviors", s.handleEnableBehavior)
+	mux.HandleFunc("DELETE /api/behaviors/{id}", s.handleDisableBehavior)
+	mux.HandleFunc("PUT /api/behaviors/templates/{name}", s.handleSaveBehaviorTemplate)
 	mux.HandleFunc("GET /api/safety", s.handleSafety)
 	mux.HandleFunc("GET /api/buttons", s.handleButtons)
 	mux.HandleFunc("GET /api/memories", s.handleMemories)
+	mux.HandleFunc("PUT /api/memories", s.handleUpdateMemories)
 	mux.HandleFunc("GET /api/prompts", s.handlePrompts)
 	mux.HandleFunc("GET /api/prompts/preview", s.handlePromptPreview)
 	mux.HandleFunc("GET /api/media", s.handleMediaList)
@@ -83,7 +95,7 @@ func NewServer(a *app.App, cfg Config) *Server {
 	// Embedded static UI
 	mux.Handle("GET /", s.staticHandler())
 
-	s.handler = s.withSecurityHeaders(s.withAuth(mux))
+	s.handler = s.withSecurityHeaders(s.withCSRFProtection(s.withAuth(mux)))
 	s.httpServer = &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           s.handler,
@@ -111,7 +123,7 @@ func (s *Server) Start() error {
 	boundAddr := ln.Addr().String()
 	fmt.Printf("[Web] Inspector listening at http://%s\n", boundAddr)
 	if !isLoopbackAddr(boundAddr) && s.cfg.Token == "" {
-		fmt.Printf("[Web] WARNING: Inspector bound to non-loopback address %s without BLADY_WEB_TOKEN! Set BLADY_WEB_TOKEN to protect your private WhatsApp data.\n", boundAddr)
+		fmt.Printf("[Web] WARNING: Web UI bound to non-loopback address %s without BLADY_WEB_TOKEN! Configuration writes and private WhatsApp data are exposed — set BLADY_WEB_TOKEN.\n", boundAddr)
 	}
 
 	go func() {
@@ -143,6 +155,31 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withCSRFProtection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+				writeJSONError(w, http.StatusForbidden, "cross-origin request blocked")
+				return
+			}
+		}
+		if r.URL.Path != "/api/auth" && r.URL.Path != "/api/auth/logout" {
+			hasUIHeader := r.Header.Get("X-Blady-UI") == "1"
+			hasAuthHeader := strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || strings.TrimSpace(r.Header.Get("X-Blady-Token")) != ""
+			if !hasUIHeader && !hasAuthHeader {
+				writeJSONError(w, http.StatusForbidden, "missing required X-Blady-UI header")
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }

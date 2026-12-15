@@ -108,9 +108,9 @@ The project is structured as a Go application with modular internal packages loc
 
 #### [`pkg/web`](./pkg/web)
 
-**Read-Only Web Inspector Service.**
+**Web Inspector & Configuration Service.**
 
-- **Purpose**: Localhost-bound (`127.0.0.1:8787` by default, configurable via `-web-addr`/`BLADY_WEB_ADDR`, optional `BLADY_WEB_TOKEN` auth) HTTP server with a read-only JSON + SSE API (`api.go`, including live `/api/whatsapp/qr.png` pairing QR and auth health banners) and an embedded zero-dependency dashboard (`static/`) to inspect runtime status, sanitized config, action policy matrix, contacts, chat history, media/transcripts, tasks, behaviors, watcher rules, withheld actions, LLM logs, and live rendered prompt previews.
+- **Purpose**: Localhost-bound (`127.0.0.1:8787` by default, configurable via `-web-addr`/`BLADY_WEB_ADDR`, optional `BLADY_WEB_TOKEN` auth, CSRF-protected via `Origin` + `X-Blady-UI`) HTTP server with a JSON + SSE API (`api.go`, `config_api.go`, including live `/api/whatsapp/qr.png` pairing QR) and an embedded zero-dependency dashboard (`static/`) to inspect runtime status, contacts, chat history, media/transcripts, watcher rules (read-only per `DESIGN.md`), withheld actions, LLM logs, and live rendered prompt previews, as well as configure LLM/Batata settings (with live connection testing & model discovery), edit `memories.txt`, and manage tasks and behaviors.
 
 ---
 

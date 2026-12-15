@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -147,8 +148,8 @@ func (c *Client) Chat(ctx context.Context, messages []llm.Message, options map[s
 	return nil, finalErr
 }
 
-// CheckHealth probes the Ollama server via /api/tags.
-func (c *Client) CheckHealth(ctx context.Context) error {
+// ListModels queries Ollama /api/tags and returns sorted installed model names.
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -157,24 +158,46 @@ func (c *Client) CheckHealth(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/api/tags", nil)
 	if err != nil {
-		return fmt.Errorf("failed to create ollama health request: %w", err)
+		return nil, fmt.Errorf("failed to create ollama health request: %w", err)
 	}
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		return fmt.Errorf("ollama health check failed: %w", err)
+		return nil, fmt.Errorf("ollama health check failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return &llm.AuthError{
+		return nil, &llm.AuthError{
 			Provider:   "ollama",
 			StatusCode: resp.StatusCode,
 			Message:    strings.TrimSpace(string(body)),
 		}
 	}
-	return fmt.Errorf("ollama health check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ollama health check returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return []string{}, nil
+	}
+	models := make([]string, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if m.Name != "" {
+			models = append(models, m.Name)
+		}
+	}
+	sort.Strings(models)
+	return models, nil
+}
+
+// CheckHealth probes the Ollama server via /api/tags.
+func (c *Client) CheckHealth(ctx context.Context) error {
+	_, err := c.ListModels(ctx)
+	return err
 }

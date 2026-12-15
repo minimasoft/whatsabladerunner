@@ -138,6 +138,34 @@ func (k *Kernel) GetConfig() Config {
 	return k.Config
 }
 
+// UpdateConfig atomically validates, persists (0600), and commits changes to Batata config.
+func (k *Kernel) UpdateConfig(fn func(*Config) error) (Config, error) {
+	k.StateMu.Lock()
+	defer k.StateMu.Unlock()
+
+	next := k.Config
+	if err := fn(&next); err != nil {
+		return k.Config, err
+	}
+
+	if dir := filepath.Dir(k.ConfigPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return k.Config, fmt.Errorf("failed to create config dir: %w", err)
+		}
+	}
+
+	data, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return k.Config, fmt.Errorf("failed to marshal config: %w", err)
+	}
+	if err := safety.WriteFileAtomic(k.ConfigPath, data, 0600); err != nil {
+		return k.Config, fmt.Errorf("failed to write config: %w", err)
+	}
+
+	k.Config = next
+	return k.Config, nil
+}
+
 func (k *Kernel) StartSetup(sendFunc func(string)) {
 	k.StateMu.Lock()
 	defer k.StateMu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"rsc.io/qr"
 
 	"whatsabladerunner/pkg/app"
+	"whatsabladerunner/pkg/batata"
 	"whatsabladerunner/pkg/behaviors"
 	"whatsabladerunner/pkg/bot"
 	"whatsabladerunner/pkg/bot/actions"
@@ -254,12 +255,29 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	supportedLangs := make([]map[string]any, 0, len(batata.SupportedLanguages))
+	for i, label := range batata.SupportedLanguages {
+		lang := batata.Language(i + 1)
+		supportedLangs = append(supportedLangs, map[string]any{
+			"id":          i + 1,
+			"label":       label,
+			"prompt_name": lang.PromptName(),
+		})
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"batata": sanitizedCfg,
 		"environment": map[string]any{
 			"blady_log_llm":        llm.IsLoggingEnabled(),
 			"web_addr":             s.Addr(),
 			"web_token_configured": s.cfg.Token != "",
+		},
+		"supported_languages": supportedLangs,
+		"cerebras_preset_models": []string{
+			"qwen-3-235b-a22b-instruct-2507",
+			"zai-glm-4.6",
+			"gpt-oss-120b",
+			"llama-3.3-70b",
 		},
 		"actions": policyMatrix,
 	})
